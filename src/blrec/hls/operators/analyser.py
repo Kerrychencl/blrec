@@ -41,10 +41,13 @@ class Analyser:
         self._video_height: int = 0
 
     def _on_profile_updated(self, profile: StreamProfile) -> None:
-        video_profile = profile['streams'][0]
-        assert video_profile['codec_type'] == 'video'
-        self._video_width = video_profile['width']
-        self._video_height = video_profile['height']
+        video_profile = next(
+            (s for s in profile.get('streams', []) if s.get('codec_type') == 'video'),
+            None,
+        )
+        if video_profile is not None:
+            self._video_width = video_profile.get('width', 0)
+            self._video_height = video_profile.get('height', 0)
 
     def make_metadata(self) -> MetaData:
         return MetaData(

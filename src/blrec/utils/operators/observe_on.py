@@ -1,4 +1,5 @@
-from queue import Queue
+from contextlib import suppress
+from queue import Empty, Full, Queue
 from threading import Thread, current_thread
 from typing import Any, Callable, Dict, Optional, TypeVar
 
@@ -23,35 +24,58 @@ def observe_on_new_thread(
             subscription = SerialDisposable()
             queue: Queue[Callable[..., Any]] = Queue(maxsize=queue_size or 0)
 
+            def _put(fn: Callable[..., Any]) -> None:
+                while not disposed:
+                    try:
+                        queue.put(fn, timeout=0.2)
+                        return
+                    except Full:
+                        continue
+
             def run() -> None:
                 with logger.contextualize(**(logger_context or {})):
                     while not disposed:
-                        queue.get()()
+                        item = queue.get()
+                        if disposed:
+                            break
+                        item()
 
             thread = Thread(target=run, name=thread_name, daemon=True)
             thread.start()
 
             def on_next(value: _T) -> None:
-                queue.put(lambda: observer.on_next(value))
+                if disposed:
+                    return
+                _put(lambda: observer.on_next(value))
 
             def on_error(exc: Exception) -> None:
-                queue.put(lambda: observer.on_error(exc))
+                if disposed:
+                    return
+                _put(lambda: observer.on_error(exc))
 
             def on_completed() -> None:
-                queue.put(lambda: observer.on_completed)
+                if disposed:
+                    return
+                _put(lambda: observer.on_completed())
 
             def dispose() -> None:
                 nonlocal disposed
                 disposed = True
-                queue.put(lambda: None)
+                while True:
+                    try:
+                        queue.get_nowait()
+                    except Empty:
+                        break
+                with suppress(Full):
+                    queue.put_nowait(lambda: None)
                 if thread is not current_thread():
-                    thread.join()
+                    thread.join(timeout=5.0)
 
             subscription.disposable = source.subscribe(
                 on_next, on_error, on_completed, scheduler=scheduler
             )
 
-            return CompositeDisposable(subscription, Disposable(dispose))
+            return CompositeDisposable(Disposable(dispose), subscription)
 
         return Observable(subscribe)
 

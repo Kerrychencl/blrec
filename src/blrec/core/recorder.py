@@ -380,11 +380,13 @@ class Recorder(
 
     async def on_live_began(self, live: Live) -> None:
         self._logger.info('The live has began')
+        self._live.reset_hevc_fallback()
         self._print_live_info()
         await self._start_recording()
 
     async def on_live_ended(self, live: Live) -> None:
         self._logger.info('The live has ended')
+        self._live.reset_hevc_fallback()
         await asyncio.sleep(3)
         self._stream_available = False
         self._stream_recorder.stream_available_time = None

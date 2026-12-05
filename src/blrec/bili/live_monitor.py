@@ -135,30 +135,34 @@ class LiveMonitor(EventEmitter[LiveEventListener], DanmakuListener, SwitchableMi
             await self._emit('room_changed', self._live.room_info)
 
     async def _handle_status_change(self, current_status: LiveStatus) -> None:
+        prev_status = self._previous_status
+        self._previous_status = current_status
+
         self._logger.debug(
             'Live status changed from {} to {}'.format(
-                self._previous_status.name, current_status.name
+                prev_status.name, current_status.name
             )
         )
 
-        await self._emit('live_status_changed', current_status, self._previous_status)
+        await self._emit('live_status_changed', current_status, prev_status)
 
         if current_status != LiveStatus.LIVE:
             self._status_count = 0
             self._stream_available = False
-            await self._emit('live_ended', self._live)
+            if prev_status == LiveStatus.LIVE:
+                await self._emit('live_ended', self._live)
             await self._stop_checking()
         else:
             self._status_count += 1
 
             if self._status_count == 1:
-                assert self._previous_status != LiveStatus.LIVE
+                assert prev_status != LiveStatus.LIVE
                 await self._emit('live_began', self._live)
                 self._start_checking()
             elif self._status_count == 2:
-                assert self._previous_status == LiveStatus.LIVE
+                assert prev_status == LiveStatus.LIVE
             elif self._status_count > 2:
-                assert self._previous_status == LiveStatus.LIVE
+                assert prev_status == LiveStatus.LIVE
                 await self._emit('live_stream_reset', self._live)
             else:
                 pass
@@ -166,8 +170,6 @@ class LiveMonitor(EventEmitter[LiveEventListener], DanmakuListener, SwitchableMi
         self._logger.debug(
             'Number of sequential LIVE status: {}'.format(self._status_count)
         )
-
-        self._previous_status = current_status
 
     async def check_live_status(self) -> None:
         self._logger.debug('Checking live status...')

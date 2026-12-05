@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import struct
+import time
 import zlib
 from contextlib import suppress
 from enum import Enum, IntEnum
@@ -72,7 +73,13 @@ class DanmakuClient(EventEmitter[DanmakuListener], AsyncStoppableMixin):
         self._danmu_info: Dict[str, Any] = COMMON_DANMU_INFO
         self._host_index: int = 0
         self._retry_delay: int = 0
+        self._retry_count: int = 0
+        self._connected_at: float = 0.0
         self._MAX_RETRIES: Final[int] = max_retries
+        self._reconnect_lock: asyncio.Lock = asyncio.Lock()
+        self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
+        self._heartbeat_task: Optional[asyncio.Task[Any]] = None
+        self._message_loop_task: Optional[asyncio.Task[Any]] = None
 
         self._protover: int = WS.BODY_PROTOCOL_VERSION_BROTLI
         if ver := os.environ.get('BLREC_DANMAKU_PROTOCOL_VERSION'):
@@ -118,13 +125,14 @@ class DanmakuClient(EventEmitter[DanmakuListener], AsyncStoppableMixin):
         self._logger.debug('Restarted danmaku client')
 
     async def reconnect(self) -> None:
-        if self.stopped:
-            return
+        async with self._reconnect_lock:
+            if self.stopped:
+                return
 
-        self._logger.debug('Reconnecting...')
-        await self._disconnect()
-        await self._connect()
-        await self._emit('client_reconnected')
+            self._logger.debug('Reconnecting...')
+            await self._disconnect()
+            await self._connect()
+            await self._emit('client_reconnected')
 
     @retry(
         wait=wait_exponential(multiplier=0.1, max=10),
@@ -140,6 +148,7 @@ class DanmakuClient(EventEmitter[DanmakuListener], AsyncStoppableMixin):
             reply = await self._recieve_auth_reply()
             await self._handle_auth_reply(reply)
         except Exception:
+            await self._close_websocket()
             self._host_index += 1
             if self._host_index >= len(self._danmu_info['host_list']):
                 self._host_index = 0
@@ -147,6 +156,7 @@ class DanmakuClient(EventEmitter[DanmakuListener], AsyncStoppableMixin):
                 await self._update_danmu_info()
             raise
         else:
+            self._connected_at = time.monotonic()
             self._logger.debug('Connected to server')
             await self._emit('client_connected')
 
@@ -245,29 +255,43 @@ class DanmakuClient(EventEmitter[DanmakuListener], AsyncStoppableMixin):
         await self._emit('client_disconnected')
 
     async def _close_websocket(self) -> None:
-        with suppress(BaseException):
-            await self._ws.close()
+        ws = self._ws
+        self._ws = None
+        if ws is not None:
+            with suppress(BaseException):
+                await ws.close()
 
     def _create_heartbeat_task(self) -> None:
         self._heartbeat_task = asyncio.create_task(self._send_heartbeat())
         self._heartbeat_task.add_done_callback(exception_callback)
 
     async def _cancel_heartbeat_task(self) -> None:
-        self._heartbeat_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await self._heartbeat_task
+        task = self._heartbeat_task
+        self._heartbeat_task = None
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
     @async_task_with_logger_context
     async def _send_heartbeat(self) -> None:
         data = Frame.encode(WS.OP_HEARTBEAT, '')
         while True:
+            ws = self._ws
+            if ws is None or self.stopped:
+                break
             try:
-                await self._ws.send_bytes(data)
+                await ws.send_bytes(data)
             except Exception as exc:
                 self._logger.warning(f'Failed to send heartbeat: {repr(exc)}')
                 await self._emit('error_occurred', exc)
-                task = asyncio.create_task(self.restart())
-                task.add_done_callback(exception_callback)
+                await self._close_websocket()
+                if (
+                    (self._message_loop_task is None or self._message_loop_task.done())
+                    and not self.stopped
+                ):
+                    task = asyncio.create_task(self.restart())
+                    task.add_done_callback(exception_callback)
                 break
             await asyncio.sleep(self._HEARTBEAT_INTERVAL)
 
@@ -277,14 +301,17 @@ class DanmakuClient(EventEmitter[DanmakuListener], AsyncStoppableMixin):
         self._logger.debug('Created message loop')
 
     async def _terminate_message_loop(self) -> None:
-        self._message_loop_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await self._message_loop_task
+        task = self._message_loop_task
+        self._message_loop_task = None
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
         self._logger.debug('Terminated message loop')
 
     @async_task_with_logger_context
     async def _message_loop(self) -> None:
-        while True:
+        while not self.stopped:
             for msg in await self._receive():
                 await self._dispatch_message(msg)
 
@@ -295,11 +322,19 @@ class DanmakuClient(EventEmitter[DanmakuListener], AsyncStoppableMixin):
         self._reset_retry()
 
         while True:
+            if self.stopped:
+                return []
+            ws = self._ws
+            if ws is None:
+                await self._handle_receive_error(ConnectionError('WebSocket is closed'))
+                continue
             try:
-                wsmsg = await self._ws.receive(timeout=self._HEARTBEAT_INTERVAL * 2)
+                wsmsg = await ws.receive(timeout=self._HEARTBEAT_INTERVAL * 2)
             except Exception as e:
                 await self._handle_receive_error(e)
             else:
+                if self.stopped:
+                    return []
                 if wsmsg.type == aiohttp.WSMsgType.BINARY:
                     if result := await self._handle_data(wsmsg.data):
                         return result
@@ -307,7 +342,7 @@ class DanmakuClient(EventEmitter[DanmakuListener], AsyncStoppableMixin):
                     await self._handle_receive_error(cast(Exception, wsmsg.data))
                 elif wsmsg.type == aiohttp.WSMsgType.CLOSED:
                     msg = 'WebSocket Closed'
-                    exc = aiohttp.WebSocketError(self._ws.close_code or 1006, msg)
+                    exc = aiohttp.WebSocketError(ws.close_code or 1006, msg)
                     await self._handle_receive_error(exc)
                 else:
                     await self._handle_receive_error(ValueError(wsmsg))
@@ -321,7 +356,12 @@ class DanmakuClient(EventEmitter[DanmakuListener], AsyncStoppableMixin):
                 msg = cast(List[str], msg)
                 return [json.loads(m) for m in msg]
             elif op == WS.OP_HEARTBEAT_REPLY:
-                pass
+                if (
+                    self._retry_count > 0
+                    and self._connected_at > 0.0
+                    and (time.monotonic() - self._connected_at) >= self._HEARTBEAT_INTERVAL
+                ):
+                    self._reset_retry()
         except Exception as e:
             self._logger.warning(
                 f'Failed to handle data: {repr(e)}, data: {repr(data)}'
@@ -330,10 +370,10 @@ class DanmakuClient(EventEmitter[DanmakuListener], AsyncStoppableMixin):
         return None
 
     async def _handle_receive_error(self, exc: Exception) -> None:
+        if self.stopped:
+            return
         self._logger.warning(f'Failed to receive message: {repr(exc)}')
         await self._emit('error_occurred', exc)
-        if isinstance(exc, asyncio.TimeoutError):
-            return
         await self._retry()
 
     def _reset_retry(self) -> None:

@@ -174,10 +174,10 @@ class Notifier(SwitchableMixin, ABC):
         raise NotImplementedError
 
 
-BEGAN_MESSAGE_TITLE: Final[str] = '{{ event.data.user_info.name }} 开播啦'
+BEGAN_MESSAGE_TITLE: Final[str] = '{{ event.data.user_info.name }} 開播啦'
 ENDED_MESSAGE_TITLE: Final[str] = '{{ event.data.user_info.name }} 下播了'
-SPACE_MESSAGE_TITLE: Final[str] = '空间不足！'
-ERROR_MESSAGE_TITLE: Final[str] = '出错了~'
+SPACE_MESSAGE_TITLE: Final[str] = '空間不足！'
+ERROR_MESSAGE_TITLE: Final[str] = '出錯了~'
 
 
 class MessageNotifier(Notifier, ABC):
@@ -208,7 +208,7 @@ class MessageNotifier(Notifier, ABC):
             content = template.render(event=attr.asdict(event), env=env)
         except Exception as e:
             logger.warning(f'Failed to render began message template: {repr(e)}')
-            title = f'{event.data.user_info.name} 开播啦'
+            title = f'{event.data.user_info.name} 開播啦'
             content = format_exception(e)
         return title, content
 
@@ -234,7 +234,7 @@ class MessageNotifier(Notifier, ABC):
             content = template.render(event=attr.asdict(event), env=env)
         except Exception as e:
             logger.warning(f'Failed to render space message template: {repr(e)}')
-            title = '空间不足！'
+            title = '空間不足！'
             content = format_exception(e)
         return title, content
 
@@ -247,7 +247,7 @@ class MessageNotifier(Notifier, ABC):
             content = template.render(event=attr.asdict(event), env=env)
         except Exception as e:
             logger.warning(f'Failed to render error message template: {repr(e)}')
-            title = '出错了~'
+            title = '出錯了~'
             content = format_exception(e)
         return title, content
 

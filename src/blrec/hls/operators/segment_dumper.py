@@ -97,32 +97,46 @@ class SegmentDumper:
             logger.debug('the current init section is identical to the previous one')
             return False
 
-        prev_video_profile = prev_profile['streams'][0]
-        prev_audio_profile = prev_profile['streams'][1]
-        assert prev_video_profile['codec_type'] == 'video'
-        assert prev_audio_profile['codec_type'] == 'audio'
+        prev_video_profile = next(
+            (s for s in prev_profile.get('streams', []) if s.get('codec_type') == 'video'),
+            None,
+        )
+        prev_audio_profile = next(
+            (s for s in prev_profile.get('streams', []) if s.get('codec_type') == 'audio'),
+            None,
+        )
 
-        curr_video_profile = curr_profile['streams'][0]
-        curr_audio_profile = curr_profile['streams'][1]
-        assert curr_video_profile['codec_type'] == 'video'
-        assert curr_audio_profile['codec_type'] == 'audio'
+        curr_video_profile = next(
+            (s for s in curr_profile.get('streams', []) if s.get('codec_type') == 'video'),
+            None,
+        )
+        curr_audio_profile = next(
+            (s for s in curr_profile.get('streams', []) if s.get('codec_type') == 'audio'),
+            None,
+        )
 
-        if (
-            prev_video_profile['codec_name'] != curr_video_profile['codec_name']
-            or prev_video_profile['width'] != curr_video_profile['width']
-            or prev_video_profile['height'] != curr_video_profile['height']
-            or prev_video_profile['coded_width'] != curr_video_profile['coded_width']
-            or prev_video_profile['coded_height'] != curr_video_profile['coded_height']
-        ):
-            logger.warning('Video parameters changed')
+        if prev_video_profile and curr_video_profile:
+            if (
+                prev_video_profile.get('codec_name') != curr_video_profile.get('codec_name')
+                or prev_video_profile.get('width') != curr_video_profile.get('width')
+                or prev_video_profile.get('height') != curr_video_profile.get('height')
+                or prev_video_profile.get('coded_width') != curr_video_profile.get('coded_width')
+                or prev_video_profile.get('coded_height') != curr_video_profile.get('coded_height')
+            ):
+                logger.warning('Video parameters changed')
+        elif bool(prev_video_profile) != bool(curr_video_profile):
+            logger.warning('Video stream added or removed')
 
-        if (
-            prev_audio_profile['codec_name'] != curr_audio_profile['codec_name']
-            or prev_audio_profile['channels'] != curr_audio_profile['channels']
-            or prev_audio_profile['sample_rate'] != curr_audio_profile['sample_rate']
-            or prev_audio_profile.get('bit_rate') != curr_audio_profile.get('bit_rate')
-        ):
-            logger.warning('Audio parameters changed')
+        if prev_audio_profile and curr_audio_profile:
+            if (
+                prev_audio_profile.get('codec_name') != curr_audio_profile.get('codec_name')
+                or prev_audio_profile.get('channels') != curr_audio_profile.get('channels')
+                or prev_audio_profile.get('sample_rate') != curr_audio_profile.get('sample_rate')
+                or prev_audio_profile.get('bit_rate') != curr_audio_profile.get('bit_rate')
+            ):
+                logger.warning('Audio parameters changed')
+        elif bool(prev_audio_profile) != bool(curr_audio_profile):
+            logger.warning('Audio stream added or removed')
 
         logger.debug(
             'must split the file '
@@ -143,32 +157,60 @@ class SegmentDumper:
             disposed = False
             subscription = SerialDisposable()
             last_init_item: Optional[InitSectionData] = None
+            pending_init: Optional[InitSectionData] = None
+            pending_split: bool = False
 
             def on_next(item: Union[InitSectionData, SegmentData]) -> None:
-                nonlocal last_init_item
-                split_file = False
+                nonlocal last_init_item, pending_init, pending_split
 
                 if isinstance(item, InitSectionData):
-                    if self._is_redundant(last_init_item, item):
+                    ref_init = pending_init if pending_init is not None else last_init_item
+                    if self._is_redundant(ref_init, item):
+                        if self._need_split_file(item):
+                            pending_split = True
                         return
-                    split_file = self._must_split_file(last_init_item, item)
-                    last_init_item = item
 
-                if not split_file:
-                    split_file = self._need_split_file(item)
+                    must_split = self._must_split_file(ref_init, item)
+                    want_split = must_split or self._need_split_file(item)
 
-                if split_file:
-                    self._close_file()
-                    self._reset()
+                    if self._file is not None and want_split:
+                        self._close_file()
+                        self._reset()
+
+                    pending_init = item
+                    if want_split:
+                        pending_split = True
+                    return
+
+                want_split = pending_split or self._need_split_file(item)
+                need_open = self._file is None or want_split
+
+                if need_open:
+                    init_to_write = pending_init if pending_init is not None else last_init_item
+                    assert init_to_write is not None
+                    if self._file is not None:
+                        self._close_file()
+                        self._reset()
                     self._open_file()
+                    try:
+                        offset, size = self._write_data(init_to_write)
+                        self._update_filesize(size)
+                        observer.on_next(attr.evolve(init_to_write, offset=offset))
+                        last_init_item = init_to_write
+                        pending_init = None
+                        pending_split = False
+
+                        offset, size = self._write_data(item)
+                        self._update_filesize(size)
+                        observer.on_next(attr.evolve(item, offset=offset))
+                    except Exception as e:
+                        logger.error(f'Failed to write data: {repr(e)}')
+                        self._close_file()
+                        self._reset()
+                        observer.on_error(e)
+                    return
 
                 try:
-                    if split_file and not isinstance(item, InitSectionData):
-                        assert last_init_item is not None
-                        offset, size = self._write_data(last_init_item)
-                        self._update_filesize(size)
-                        observer.on_next(attr.evolve(last_init_item, offset=offset))
-
                     offset, size = self._write_data(item)
                     self._update_filesize(size)
                     observer.on_next(attr.evolve(item, offset=offset))
@@ -190,9 +232,11 @@ class SegmentDumper:
 
             def dispose() -> None:
                 nonlocal disposed
-                nonlocal last_init_item
+                nonlocal last_init_item, pending_init, pending_split
                 disposed = True
                 last_init_item = None
+                pending_init = None
+                pending_split = False
                 self._close_file()
                 self._reset()
 

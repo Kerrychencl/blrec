@@ -148,3 +148,15 @@ _*/
 
 # PyCharm
 .idea/
+
+# Local backups, config and runtime artifacts
+*.bak
+*.orig.bak
+settings.toml
+_blrec_watchdog.ps1
+blrec_run.bat
+verify_*.py
+fix_covers_16_9.py
+日志文件/
+录播文件/
+

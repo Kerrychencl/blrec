@@ -22,6 +22,8 @@ class PlaylistResolver:
         self._stream_url_resolver = stream_url_resolver
         self._last_media_sequence: int = 0
         self._last_sequence_number: Optional[int] = None
+        self._last_playlist_endlist: bool = False
+        self._after_endlist_reset: bool = False
 
     def __call__(self, source: Observable[m3u8.M3U8]) -> Observable[m3u8.Segment]:
         return self._solve(source).pipe(
@@ -32,6 +34,8 @@ class PlaylistResolver:
     def _solve(self, source: Observable[m3u8.M3U8]) -> Observable[m3u8.Segment]:
         self._last_media_sequence = 0
         self._last_sequence_number = None
+        self._last_playlist_endlist = False
+        self._after_endlist_reset = False
 
         def subscribe(
             observer: abc.ObserverBase[m3u8.Segment],
@@ -46,7 +50,22 @@ class PlaylistResolver:
                 nonlocal attempts
                 discontinuity = False
 
-                if playlist.is_endlist:
+                is_endlist = bool(playlist.is_endlist)
+                if self._after_endlist_reset:
+                    self._after_endlist_reset = False
+                    if is_endlist and not self._stream_url_resolver.is_room_living():
+                        logger.debug(
+                            'Skipping residual ENDLIST playlist after stream ended'
+                        )
+                        self._last_playlist_endlist = True
+                        attempts += 1
+                        if attempts > 3:
+                            attempts = 0
+                            observer.on_error(NoNewSegments())
+                        return
+
+                self._last_playlist_endlist = is_endlist
+                if is_endlist:
                     logger.debug('Playlist ended')
 
                 if playlist.media_sequence < self._last_media_sequence:
@@ -112,5 +131,6 @@ class PlaylistResolver:
     def _before_retry(self, exc: Exception) -> None:
         if not isinstance(exc, NoNewSegments):
             return
+        self._after_endlist_reset = self._last_playlist_endlist
         logger.warning('No new segments received, trying to update the stream url.')
         self._stream_url_resolver.reset()

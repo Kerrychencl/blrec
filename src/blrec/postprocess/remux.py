@@ -1,7 +1,7 @@
 import os
 import re
-import shlex
-from subprocess import PIPE, Popen
+from contextlib import suppress
+from subprocess import PIPE, Popen, TimeoutExpired
 from typing import Any, Final, List, Optional, Union
 
 import attr
@@ -24,6 +24,7 @@ class RemuxingProgress:
 _ERROR_PATTERN = re.compile(
     r'\b(error|missing|invalid|corrupt|illegal|overflow|out of range)\b', re.IGNORECASE
 )
+_EMPTY_MEDIA_PATTERN = re.compile(r'video:\s*0\s*KiB\s+audio:\s*0\s*KiB', re.IGNORECASE)
 
 
 @attr.s(auto_attribs=True, slots=True, frozen=True)
@@ -35,9 +36,16 @@ class RemuxingResult:
     def is_done(self) -> bool:
         return self.return_code == 0
 
+    def is_empty_output(self) -> bool:
+        return (
+            'Output file is empty' in self.output
+            or _EMPTY_MEDIA_PATTERN.search(self.output) is not None
+        )
+
     def is_successful(self) -> bool:
         return (
             self.is_done()
+            and not self.is_empty_output()
             and not self.may_timestamps_incorrect()
             and not self.has_errors()
         )
@@ -109,8 +117,10 @@ def remux_video(
 
         disposed = False
         cancelable = SerialDisposable()
+        proc_ref: Optional[Popen[str]] = None
 
         def action(scheduler: abc.SchedulerBase, state: Optional[Any] = None) -> None:
+            nonlocal proc_ref
             if disposed:
                 return
 
@@ -123,25 +133,25 @@ def remux_video(
                 postfix=postfix,
                 disable=not display_progress,
             ) as pbar:
-                cmd = f'ffmpeg -i "{in_path}"'
+                args: List[str] = ['ffmpeg', '-i', in_path]
                 if metadata_path is not None:
-                    cmd += f' -i "{metadata_path}" -map_metadata 1'
-                cmd += ' -codec copy'
+                    args.extend(['-i', metadata_path, '-map_metadata', '1'])
+                args.extend(['-codec', 'copy'])
                 if remove_filler_data:
                     # https://forum.doom9.org/showthread.php?t=152051
                     # ISO_IEC_14496-10_2020(E)
                     # Table 7-1 – NAL unit type codes, syntax element categories, and NAL unit type classes  # noqa
                     # 7.4.2.7 Filler data RBSP semantics
-                    cmd += ' -bsf:v filter_units=remove_types=12'
-                cmd += f' "{out_path}" -y'
+                    args.extend(['-bsf:v', 'filter_units=remove_types=12'])
+                args.extend([out_path, '-y'])
 
-                args = shlex.split(cmd)
                 out_lines: List[str] = []
 
                 try:
                     with Popen(
                         args, stderr=PIPE, encoding='utf8', errors='backslashreplace'
                     ) as process:
+                        proc_ref = process
                         assert process.stderr is not None
                         while not disposed:
                             line = process.stderr.readline()
@@ -163,22 +173,41 @@ def remux_video(
                             if should_output_line(line):
                                 out_lines.append(line)
 
+                        if disposed and process.poll() is None:
+                            with suppress(Exception):
+                                process.terminate()
+                            try:
+                                process.wait(timeout=3)
+                            except TimeoutExpired:
+                                with suppress(Exception):
+                                    process.kill()
+                                with suppress(Exception):
+                                    process.wait()
+
                         if not disposed and process.returncode == 0:
                             pbar.update(total)
                             progress = RemuxingProgress(total, total)
                             observer.on_next(progress)
                 except Exception as e:
-                    observer.on_error(e)
+                    if not disposed:
+                        observer.on_error(e)
                 else:
-                    result = RemuxingResult(process.returncode, ''.join(out_lines))
-                    observer.on_next(result)
-                    observer.on_completed()
+                    if not disposed:
+                        result = RemuxingResult(process.returncode, ''.join(out_lines))
+                        observer.on_next(result)
+                        observer.on_completed()
+                finally:
+                    proc_ref = None
 
         cancelable.disposable = _scheduler.schedule(action)
 
         def dispose() -> None:
             nonlocal disposed
             disposed = True
+            proc = proc_ref
+            if proc is not None and proc.poll() is None:
+                with suppress(Exception):
+                    proc.terminate()
 
         return CompositeDisposable(cancelable, Disposable(dispose))
 

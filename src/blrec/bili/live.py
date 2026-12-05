@@ -32,6 +32,29 @@ _INFO_PATTERN = re.compile(
     rb'<script>\s*window\.__NEPTUNE_IS_MY_WAIFU__\s*=\s*(\{.*?\})\s*</script>'
 )
 _LIVE_STATUS_PATTERN = re.compile(rb'"live_status"\s*:\s*(\d)')
+_HEVC_SUFFIX_RE = re.compile(r'_(?:prohevc|minihevc|hevc|bluray)$', re.IGNORECASE)
+
+
+def _normalize_stream_key(path_or_url: str) -> str:
+    raw = (path_or_url or '').strip()
+    if not raw:
+        return ''
+    path = raw.split('?', 1)[0]
+    if '://' in path:
+        path = path.split('://', 1)[1]
+        slash = path.find('/')
+        path = path[slash:] if slash >= 0 else ''
+    parts = [p for p in path.split('/') if p]
+    if not parts:
+        return ''
+    last_lower = parts[-1].lower()
+    if len(parts) >= 2 and (
+        last_lower in ('index.m3u8', 'index.mpd') or last_lower.endswith('.m4s')
+    ):
+        name = parts[-2]
+    else:
+        name = parts[-1].rsplit('.', 1)[0]
+    return _HEVC_SUFFIX_RE.sub('', name)
 
 
 class Live:
@@ -57,6 +80,8 @@ class Live:
         self._room_info: RoomInfo
         self._user_info: UserInfo
         self._no_flv_stream: bool
+        self._hevc_fallback_until: float = 0.0
+        self._hevc_fallback_stream_key: str = ''
 
     @property
     def base_api_urls(self) -> List[str]:
@@ -272,15 +297,14 @@ class Live:
 
         return extract_streams(play_infos)
 
-    async def get_live_stream_url(
+    async def get_live_stream_urls(
         self,
         qn: QualityNumber = 10000,
         *,
         api_platform: ApiPlatform = 'web',
         stream_format: StreamFormat = 'flv',
         stream_codec: StreamCodec = 'avc',
-        select_alternative: bool = False,
-    ) -> str:
+    ) -> list[str]:
         streams = await self.get_live_streams(qn, api_platform=api_platform)
         if not streams:
             raise NoStreamAvailable(stream_format, stream_codec, qn)
@@ -291,12 +315,70 @@ class Live:
 
         codecs = extract_codecs(formats, stream_codec)
         if not codecs:
-            raise NoStreamCodecAvailable(stream_format, stream_codec, qn)
+            if stream_format == 'fmp4' and stream_codec == 'avc':
+                hevc_codecs = extract_codecs(formats, 'hevc')
+                if hevc_codecs:
+                    hevc_accept = jsonpath(hevc_codecs, '$[*].accept_qn[*]')
+                    hevc_curr = jsonpath(hevc_codecs, '$[*].current_qn')
+                    hevc_base = str(hevc_codecs[0].get('base_url', ''))
+                    if (
+                        qn in hevc_accept
+                        and all(q == qn for q in hevc_curr)
+                        and not self.is_hevc_fallback_active(stream_key=hevc_base)
+                    ):
+                        self._logger.info(
+                            f'No AVC codec available for fmp4 qn={qn}; '
+                            'falling back to same-quality HEVC stream'
+                        )
+                        codecs = hevc_codecs
+            if not codecs:
+                raise NoStreamCodecAvailable(stream_format, stream_codec, qn)
 
         accept_qns = jsonpath(codecs, '$[*].accept_qn[*]')
         current_qns = jsonpath(codecs, '$[*].current_qn')
         if qn not in accept_qns or not all(map(lambda q: q == qn, current_qns)):
-            raise NoStreamQualityAvailable(stream_format, stream_codec, qn)
+            hevc_fallback_used = False
+            if stream_format == 'fmp4' and stream_codec == 'avc':
+                hevc_codecs = extract_codecs(formats, 'hevc')
+                if hevc_codecs:
+                    hevc_accept = jsonpath(hevc_codecs, '$[*].accept_qn[*]')
+                    hevc_curr = jsonpath(hevc_codecs, '$[*].current_qn')
+                    hevc_base = str(hevc_codecs[0].get('base_url', ''))
+                    if (
+                        qn in hevc_accept
+                        and all(q == qn for q in hevc_curr)
+                        and not self.is_hevc_fallback_active(stream_key=hevc_base)
+                    ):
+                        self._logger.info(
+                            f'AVC stream does not offer qn={qn}; '
+                            'falling back to same-quality HEVC stream'
+                        )
+                        codecs = hevc_codecs
+                        hevc_fallback_used = True
+            if not hevc_fallback_used:
+                raise NoStreamQualityAvailable(stream_format, stream_codec, qn)
+
+        # Smart HEVC upgrade for configured rooms when Bilibili forces _bluray re-encoding:
+        # At identical ~1,100 kbps bitrate, HEVC (_prohevc) gives ~30-40% better visual clarity
+        # than AVC (_bluray), while true origin AVC streams (no _bluray) are preserved untouched.
+        if (
+            stream_format == 'fmp4'
+            and stream_codec == 'avc'
+            and self._should_prefer_hevc_on_bluray(
+                stream_key=str(codecs[0].get('base_url', ''))
+            )
+            and all('_bluray' in str(c.get('base_url', '')) for c in codecs)
+        ):
+            hevc_codecs = extract_codecs(formats, 'hevc')
+            if hevc_codecs:
+                hevc_accept = jsonpath(hevc_codecs, '$[*].accept_qn[*]')
+                hevc_curr = jsonpath(hevc_codecs, '$[*].current_qn')
+                if qn in hevc_accept and all(q == qn for q in hevc_curr):
+                    self._logger.info(
+                        f'Room {self._room_id} is on transcoded _bluray; '
+                        'preferring HEVC (_prohevc) for better quality at low bitrate'
+                    )
+                    codecs = hevc_codecs
 
         def sort_by_host(info: Any) -> int:
             host = info['host']
@@ -324,7 +406,23 @@ class Live:
             ({**i, 'base_url': c['base_url']} for c in codecs for i in c['url_info']),
             key=sort_by_host,
         )
-        urls = [i['host'] + i['base_url'] + i['extra'] for i in url_infos]
+        return [i['host'] + i['base_url'] + i['extra'] for i in url_infos]
+
+    async def get_live_stream_url(
+        self,
+        qn: QualityNumber = 10000,
+        *,
+        api_platform: ApiPlatform = 'web',
+        stream_format: StreamFormat = 'flv',
+        stream_codec: StreamCodec = 'avc',
+        select_alternative: bool = False,
+    ) -> str:
+        urls = await self.get_live_stream_urls(
+            qn,
+            api_platform=api_platform,
+            stream_format=stream_format,
+            stream_codec=stream_codec,
+        )
 
         if not select_alternative:
             return urls[0]
@@ -333,6 +431,52 @@ class Live:
             return urls[1]
         except IndexError:
             raise NoAlternativeStreamAvailable(stream_format, stream_codec, qn)
+
+    def mark_hevc_404(self, cooldown_sec: float = 900.0, stream_key: str = '') -> None:
+        now = time.monotonic()
+        until = now + max(0.0, float(cooldown_sec))
+        norm_key = _normalize_stream_key(stream_key)
+        was_active = now < self._hevc_fallback_until and (
+            not norm_key or norm_key == self._hevc_fallback_stream_key
+        )
+        if norm_key:
+            self._hevc_fallback_stream_key = norm_key
+        if until > self._hevc_fallback_until or not was_active:
+            self._hevc_fallback_until = until
+        if not was_active:
+            self._logger.warning(
+                f'HEVC (_prohevc) returned consecutive HTTP 404; '
+                f'falling back to AVC for {cooldown_sec:.0f}s'
+                + (f' (stream={norm_key})' if norm_key else '')
+            )
+
+    def reset_hevc_fallback(self) -> None:
+        self._hevc_fallback_until = 0.0
+        self._hevc_fallback_stream_key = ''
+
+    def is_hevc_fallback_active(self, stream_key: str = '') -> bool:
+        if time.monotonic() >= self._hevc_fallback_until:
+            return False
+        norm_key = _normalize_stream_key(stream_key)
+        if norm_key and self._hevc_fallback_stream_key and norm_key != self._hevc_fallback_stream_key:
+            old_key = self._hevc_fallback_stream_key
+            self.reset_hevc_fallback()
+            self._logger.debug(
+                f'Cleared HEVC fallback cooldown on new stream: {old_key} -> {norm_key}'
+            )
+            return False
+        return True
+
+    def _should_prefer_hevc_on_bluray(self, stream_key: str = '') -> bool:
+        import os
+
+        if self.is_hevc_fallback_active(stream_key=stream_key):
+            return False
+        raw = os.environ.get('BLREC_HEVC_ROOMS', '').strip()
+        if not raw or raw.lower() in ('0', 'false', 'off', 'none'):
+            return False
+        tokens = {t.strip() for t in raw.split(',') if t.strip()}
+        return '*' in tokens or str(self._room_id) in tokens
 
     def _check_room_play_info(self, data: ResponseData) -> None:
         if data.get('is_hidden'):

@@ -103,6 +103,20 @@ class Application:
         self._setup()
         logger.debug(f'Default umask {os.umask(0o000)}')
         logger.info(f'Launched Application v{__version__}')
+        space_gb = self._space_monitor.space_threshold / (1024**3)
+        tg_space = bool(
+            self._telegram_notifier.enabled and self._telegram_notifier.notify_space
+        )
+        logger.info(
+            'Runtime config: '
+            f"hevc_rooms={os.environ.get('BLREC_HEVC_ROOMS', '') or 'none'}, "
+            f"hls_hedge_ms={os.environ.get('BLREC_HLS_HEDGE_MS', '500')}, "
+            f"multi_cdn={os.environ.get('BLREC_MULTI_CDN', '1')}, "
+            f"cover_16_9={os.environ.get('BLREC_COVER_16_9_MODE', 'blur')}, "
+            f"ipv4={os.environ.get('BLREC_IPV4', '0')}, "
+            f'space_threshold={space_gb:.0f}GB, '
+            f'tg_space_notify={tg_space}'
+        )
         self._loading_task = asyncio.create_task(self._task_manager.load_all_tasks())
 
         def callback(future: asyncio.Future) -> None:  # type: ignore

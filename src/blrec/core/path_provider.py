@@ -43,7 +43,7 @@ class PathProvider(AsyncCooperationMixin):
             os.path.expanduser(os.path.join(self.out_dir, relpath) + '.flv')
         )
         os.makedirs(os.path.dirname(pathname), exist_ok=True)
-        while os.path.exists(pathname):
+        while self._path_conflicts(pathname):
             root, ext = os.path.splitext(pathname)
             m = re.search(r'_\((\d+)\)$', root)
             if m is None:
@@ -53,3 +53,21 @@ class PathProvider(AsyncCooperationMixin):
             pathname = root + ext
 
         return pathname
+
+    @staticmethod
+    def _path_conflicts(pathname: str) -> bool:
+        stem, _ = os.path.splitext(pathname)
+        return any(
+            os.path.exists(stem + ext)
+            for ext in (
+                '.flv',
+                '.m4s',
+                '.m3u8',
+                '.mp4',
+                '.meta.json',
+                '.m4s.meta.json',
+                '.flv.meta.json',
+                '.xml',
+                '.jpg',
+            )
+        )

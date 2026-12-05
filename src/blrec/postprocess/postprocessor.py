@@ -19,6 +19,7 @@ from ..flv.helpers import is_valid_flv_file
 from ..flv.metadata_analysis import analyse_metadata
 from ..flv.metadata_injection import InjectingProgress, inject_metadata
 from ..path import (
+    danmaku_path,
     extra_metadata_path,
     ffmpeg_metadata_path,
     playlist_path,
@@ -209,6 +210,22 @@ class Postprocessor(
         self._status = PostprocessorStatus.REMUXING
         result_path, remuxing_result = await self._remux_video_to_mp4(video_path)
 
+        if remuxing_result.is_empty_output():
+            self._logger.warning(
+                f"Detected 0-second empty m4s output for '{video_path}', cleaning up empty artifacts"
+            )
+            if not self._debug:
+                if result_path != video_path:
+                    await discard_file(result_path, 'DEBUG')
+                await discard_file(video_path)
+                await discard_file(playlist_path(video_path))
+                await discard_file(record_metadata_path(video_path), 'DEBUG')
+                await discard_file(ffmpeg_metadata_path(video_path), 'DEBUG')
+                xml_path = danmaku_path(video_path)
+                if os.path.isfile(xml_path):
+                    await discard_file(xml_path, 'DEBUG')
+            return result_path
+
         if not self._debug and self._should_delete_source_files(remuxing_result):
             await discard_file(video_path)
             await discard_file(playlist_path(video_path))
@@ -259,9 +276,11 @@ class Postprocessor(
         self._logger.info(f"Remuxing '{in_path}' to '{out_path}' ...")
         remux_result = await self._remux_video(in_path, out_path, metadata_path)
 
-        if remux_result.is_failed():
+        if remux_result.is_empty_output():
+            result_path = out_path
+        elif remux_result.is_failed():
             self._logger.error(f"Failed to remux '{in_path}' to '{out_path}'")
-            result_path = _in_path if ext == 'm4s' else in_path
+            result_path = _in_path if ext == '.m4s' else in_path
         elif remux_result.is_warned():
             self._logger.warning('Remuxing done, but ran into problems.')
             result_path = out_path
@@ -269,7 +288,7 @@ class Postprocessor(
             self._logger.info(f"Successfully remuxed '{in_path}' to '{out_path}'")
             result_path = out_path
         else:
-            pass
+            result_path = out_path
 
         self._logger.debug(f'ffmpeg output:\n{remux_result.output}')
 

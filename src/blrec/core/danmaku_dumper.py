@@ -2,7 +2,6 @@ import asyncio
 import html
 from contextlib import suppress
 from decimal import Decimal
-from threading import Lock
 from typing import Iterator, List, Optional
 
 from loguru import logger
@@ -72,10 +71,11 @@ class DanmakuDumper(
         self.record_guard_buy = record_guard_buy
         self.record_super_chat = record_super_chat
 
-        self._lock: Lock = Lock()
+        self._lock: asyncio.Lock = asyncio.Lock()
         self._path: Optional[str] = None
         self._files: List[str] = []
         self._statistics = Statistics(interval=60)
+        self._last_reported_lost_duration: float = 0.0
 
     @property
     def danmu_total(self) -> int:
@@ -120,8 +120,9 @@ class DanmakuDumper(
     async def on_video_file_created(
         self, video_path: str, record_start_time: int
     ) -> None:
-        with self._lock:
-            self._delta: float = 0
+        async with self._lock:
+            self._delta: float = 0.0
+            self._last_reported_lost_duration: float = 0.0
             self._record_start_time: int = record_start_time
             self._stream_recording_interrupted: bool = False
             self._path = danmaku_path(video_path)
@@ -130,7 +131,7 @@ class DanmakuDumper(
             self._start_dumping()
 
     async def on_video_file_completed(self, video_path: str) -> None:
-        with self._lock:
+        async with self._lock:
             await self._stop_dumping()
             self._path = None
 
@@ -159,7 +160,11 @@ class DanmakuDumper(
 
     async def on_duration_lost(self, duration: float) -> None:
         self._logger.debug(f'Total duration lost: ≈ {(duration)} s')
-        self._delta = -duration
+        reported = float(duration)
+        inc = max(0.0, reported - self._last_reported_lost_duration)
+        self._last_reported_lost_duration = max(self._last_reported_lost_duration, reported)
+        if not self._stream_recording_interrupted and inc > 0:
+            self._delta -= inc
 
     def _start_dumping(self) -> None:
         self._create_dump_task()

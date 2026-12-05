@@ -20,6 +20,8 @@ __all__ = ('PlaylistDumper',)
 
 
 class PlaylistDumper:
+    _MAX_REASONABLE_SEQ_GAP: int = 60
+
     def __init__(self, segment_dumper: SegmentDumper) -> None:
         self._segment_dumper = segment_dumper
 
@@ -36,7 +38,7 @@ class PlaylistDumper:
         self._file_opened: Subject[Tuple[str, int]] = Subject()
         self._file_closed: Subject[str] = Subject()
         self._duration_updated: Subject[float] = Subject()
-        self._segments_lost: Subject[int] = Subject()
+        self._segments_lost: Subject[float] = Subject()
 
         self._reset()
 
@@ -44,6 +46,7 @@ class PlaylistDumper:
         self._path: str = ''
         self._file: Optional[io.TextIOWrapper] = None
         self._duration: Decimal = Decimal()
+        self._duration_lost: Decimal = Decimal()
         self._last_segment: Optional[m3u8.Segment] = None
         self._last_seq_num: Optional[int] = None
         self._num_of_segments_lost: int = 0
@@ -73,7 +76,7 @@ class PlaylistDumper:
         return self._duration_updated
 
     @property
-    def segments_lost(self) -> Observable[int]:
+    def segments_lost(self) -> Observable[float]:
         return self._segments_lost
 
     def __call__(
@@ -121,8 +124,22 @@ class PlaylistDumper:
             if self._last_seq_num + 1 != curr_seq_num:
                 seg.discontinuity = True
             if self._last_seq_num + 1 < curr_seq_num:
-                self._num_of_segments_lost += curr_seq_num - self._last_seq_num - 1
-                self._segments_lost.on_next(self._num_of_segments_lost)
+                gap = curr_seq_num - self._last_seq_num - 1
+                if gap > self._MAX_REASONABLE_SEQ_GAP:
+                    logger.warning(
+                        f'Ignoring abnormal sequence gap ({gap}): '
+                        f'{self._last_seq_num} -> {curr_seq_num}'
+                    )
+                else:
+                    try:
+                        seg_dur = Decimal(str(item.segment.duration))
+                        if seg_dur <= 0:
+                            seg_dur = Decimal('1')
+                    except Exception:
+                        seg_dur = Decimal('1')
+                    self._num_of_segments_lost += gap
+                    self._duration_lost += seg_dur * gap
+                    self._segments_lost.on_next(round(float(self._duration_lost), 3))
 
         assert self._file is not None
         self._file.write(seg.dumps(self._last_segment) + '\n')

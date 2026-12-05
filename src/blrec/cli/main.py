@@ -106,8 +106,12 @@ def main() -> int:
     try:
         cli()
     except KeyboardInterrupt:
-        return 1
-    except SystemExit:
+        return 0
+    except SystemExit as e:
+        if e.code is None:
+            return 0
+        if isinstance(e.code, int):
+            return e.code
         return 1
     except BaseException as e:
         logger.exception(e)

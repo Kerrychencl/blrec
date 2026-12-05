@@ -7,6 +7,7 @@ from blrec.bili.live import Live
 from blrec.bili.live_monitor import LiveMonitor
 from blrec.bili.typing import QualityNumber
 from blrec.hls import operators as hls_ops
+from blrec.hls.cdn_pool import SharedCDNPool
 from blrec.hls.metadata_dumper import MetadataDumper
 from blrec.utils import operators as utils_ops
 
@@ -46,10 +47,14 @@ class HLSStreamRecorderImpl(StreamRecorderImpl):
             duration_limit=duration_limit,
         )
 
-        self._playlist_fetcher = hls_ops.PlaylistFetcher(self._live, self._session)
+        self._playlist_cdn_pool = SharedCDNPool()
+        self._segment_cdn_pool = SharedCDNPool()
+        self._playlist_fetcher = hls_ops.PlaylistFetcher(
+            self._live, self._session, self._stream_url_resolver, self._playlist_cdn_pool
+        )
         self._playlist_resolver = hls_ops.PlaylistResolver(self._stream_url_resolver)
         self._segment_fetcher = hls_ops.SegmentFetcher(
-            self._live, self._session, self._stream_url_resolver
+            self._live, self._session, self._stream_url_resolver, self._segment_cdn_pool
         )
         self._segment_dumper = hls_ops.SegmentDumper(self._path_provider)
         self._playlist_dumper = hls_ops.PlaylistDumper(self._segment_dumper)
