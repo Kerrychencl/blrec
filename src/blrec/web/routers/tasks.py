@@ -1,4 +1,5 @@
-from typing import Any, Dict, List
+from itertools import islice
+from typing import Any, Awaitable, Callable, Dict, List
 
 import attr
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, status
@@ -18,8 +19,22 @@ from ..responses import (
 from ..schemas import ResponseMessage
 
 app: Application = None  # type: ignore  # bypass flake8 F821
-
 router = APIRouter(prefix='/api/v1/tasks', tags=['tasks'])
+
+
+async def _run_maybe_bg(
+    background_tasks: BackgroundTasks,
+    background: bool,
+    fn: Callable[..., Awaitable[None]],
+    bg_msg: str,
+    done_msg: str,
+    *args: Any,
+) -> ResponseMessage:
+    if background:
+        background_tasks.add_task(fn, *args)
+        return ResponseMessage(message=bg_msg)
+    await fn(*args)
+    return ResponseMessage(message=done_msg)
 
 
 @router.get('/data')
@@ -29,17 +44,7 @@ async def get_task_data(
     filter: TaskDataFilter = Depends(task_data_filter),
 ) -> List[Dict[str, Any]]:
     start = (page - 1) * size
-    stop = page * size
-
-    task_data = []
-    for index, data in enumerate(filter(app.get_all_task_data())):
-        if index < start:
-            continue
-        if index >= stop:
-            break
-        task_data.append(attr.asdict(data))
-
-    return task_data
+    return [attr.asdict(d) for d in islice(filter(app.get_all_task_data()), start, start + size)]
 
 
 @router.get('/{room_id}/data', responses={**not_found_responses})
@@ -55,9 +60,7 @@ async def get_task_param(room_id: int) -> Dict[str, Any]:
 @router.get('/{room_id}/metadata', responses={**not_found_responses})
 async def get_task_metadata(room_id: int) -> Dict[str, Any]:
     metadata = app.get_task_metadata(room_id)
-    if not metadata:
-        return {}
-    return attr.asdict(metadata)
+    return attr.asdict(metadata) if metadata else {}
 
 
 @router.get('/{room_id}/profile', responses={**not_found_responses})
@@ -81,24 +84,17 @@ async def update_all_task_infos() -> ResponseMessage:
     return ResponseMessage(message='All task infos have been updated')
 
 
-@router.post(
-    '/{room_id}/info', response_model=ResponseMessage, responses={**not_found_responses}
-)
+@router.post('/{room_id}/info', response_model=ResponseMessage, responses={**not_found_responses})
 async def update_task_info(room_id: int) -> ResponseMessage:
     await app.update_task_info(room_id)
     return ResponseMessage(message='The task info has been updated')
 
 
-@router.get(
-    '/{room_id}/cut', response_model=ResponseMessage, responses={**not_found_responses}
-)
+@router.get('/{room_id}/cut', response_model=ResponseMessage, responses={**not_found_responses})
 async def can_cut_stream(room_id: int) -> ResponseMessage:
-    if app.can_cut_stream(room_id):
-        return ResponseMessage(message='The stream can been cut', data={'result': True})
-    else:
-        return ResponseMessage(
-            message='The stream cannot been cut', data={'result': False}
-        )
+    ok = app.can_cut_stream(room_id)
+    msg = 'The stream can been cut' if ok else 'The stream cannot been cut'
+    return ResponseMessage(message=msg, data={'result': ok})
 
 
 @router.post(
@@ -113,19 +109,13 @@ async def cut_stream(room_id: int) -> ResponseMessage:
     return ResponseMessage(message='The stream cutting have been triggered')
 
 
-@router.post(
-    '/start', response_model=ResponseMessage, responses={**not_found_responses}
-)
+@router.post('/start', response_model=ResponseMessage, responses={**not_found_responses})
 async def start_all_tasks() -> ResponseMessage:
     await app.start_all_tasks()
     return ResponseMessage(message='All tasks have been started')
 
 
-@router.post(
-    '/{room_id}/start',
-    response_model=ResponseMessage,
-    responses={**not_found_responses},
-)
+@router.post('/{room_id}/start', response_model=ResponseMessage, responses={**not_found_responses})
 async def start_task(room_id: int) -> ResponseMessage:
     await app.start_task(room_id)
     return ResponseMessage(message='The task has been started')
@@ -138,16 +128,12 @@ async def start_task(room_id: int) -> ResponseMessage:
     responses={**accepted_responses},
 )
 async def stop_all_tasks(
-    background_tasks: BackgroundTasks,
-    force: bool = Body(False),
-    background: bool = Body(False),
+    background_tasks: BackgroundTasks, force: bool = Body(False), background: bool = Body(False)
 ) -> ResponseMessage:
-    if background:
-        background_tasks.add_task(app.stop_all_tasks, force)
-        return ResponseMessage(message='Stopping all tasks on the background')
-
-    await app.stop_all_tasks(force)
-    return ResponseMessage(message='All tasks have been stopped')
+    return await _run_maybe_bg(
+        background_tasks, background, app.stop_all_tasks,
+        'Stopping all tasks on the background', 'All tasks have been stopped', force,
+    )
 
 
 @router.post(
@@ -157,20 +143,14 @@ async def stop_all_tasks(
     responses={**not_found_responses, **accepted_responses},
 )
 async def stop_task(
-    background_tasks: BackgroundTasks,
-    room_id: int,
-    force: bool = Body(False),
-    background: bool = Body(False),
+    background_tasks: BackgroundTasks, room_id: int, force: bool = Body(False), background: bool = Body(False)
 ) -> ResponseMessage:
     if not app.has_task(room_id):
         raise NotFoundError(f'No task for the room {room_id}')
-
-    if background:
-        background_tasks.add_task(app.stop_task, room_id, force)
-        return ResponseMessage(message='Stopping the task on the background')
-
-    await app.stop_task(room_id, force)
-    return ResponseMessage(message='The task has been stopped')
+    return await _run_maybe_bg(
+        background_tasks, background, app.stop_task,
+        'Stopping the task on the background', 'The task has been stopped', room_id, force,
+    )
 
 
 @router.post('/recorder/enable', response_model=ResponseMessage)
@@ -179,11 +159,7 @@ async def enable_all_task_recorders() -> ResponseMessage:
     return ResponseMessage(message='All task recorders have been enabled')
 
 
-@router.post(
-    '/{room_id}/recorder/enable',
-    response_model=ResponseMessage,
-    responses={**not_found_responses},
-)
+@router.post('/{room_id}/recorder/enable', response_model=ResponseMessage, responses={**not_found_responses})
 async def enable_task_recorder(room_id: int) -> ResponseMessage:
     await app.enable_task_recorder(room_id)
     return ResponseMessage(message='The task recorder has been enabled')
@@ -196,16 +172,12 @@ async def enable_task_recorder(room_id: int) -> ResponseMessage:
     responses={**accepted_responses},
 )
 async def disable_all_task_recorders(
-    background_tasks: BackgroundTasks,
-    force: bool = Body(False),
-    background: bool = Body(False),
+    background_tasks: BackgroundTasks, force: bool = Body(False), background: bool = Body(False)
 ) -> ResponseMessage:
-    if background:
-        background_tasks.add_task(app.disable_all_task_recorders, force)
-        return ResponseMessage(message='Disabling all task recorders on the background')
-
-    await app.disable_all_task_recorders(force)
-    return ResponseMessage(message='All task recorders have been disabled')
+    return await _run_maybe_bg(
+        background_tasks, background, app.disable_all_task_recorders,
+        'Disabling all task recorders on the background', 'All task recorders have been disabled', force,
+    )
 
 
 @router.post(
@@ -215,20 +187,14 @@ async def disable_all_task_recorders(
     responses={**not_found_responses, **accepted_responses},
 )
 async def disable_task_recorder(
-    background_tasks: BackgroundTasks,
-    room_id: int,
-    force: bool = Body(False),
-    background: bool = Body(False),
+    background_tasks: BackgroundTasks, room_id: int, force: bool = Body(False), background: bool = Body(False)
 ) -> ResponseMessage:
     if not app.has_task(room_id):
         raise NotFoundError(f'No task for the room {room_id}')
-
-    if background:
-        background_tasks.add_task(app.disable_task_recorder, room_id, force)
-        return ResponseMessage(message='Disabling the task recorder on the background')
-
-    await app.disable_task_recorder(room_id, force)
-    return ResponseMessage(message='The task recorder has been disabled')
+    return await _run_maybe_bg(
+        background_tasks, background, app.disable_task_recorder,
+        'Disabling the task recorder on the background', 'The task recorder has been disabled', room_id, force,
+    )
 
 
 @router.post(
@@ -238,18 +204,8 @@ async def disable_task_recorder(
     responses={**created_responses, **confict_responses, **forbidden_responses},
 )
 async def add_task(room_id: int) -> ResponseMessage:
-    """Add a task for a room.
-
-    the room_id argument can be both the real room id or the short room id.
-
-    only use the real room id for task management.
-    the short room id should be considered as a shorthand
-    only for adding tasks conveniently.
-    """
     real_room_id = await app.add_task(room_id)
-    return ResponseMessage(
-        message='Successfully Added Task', data={'room_id': real_room_id}
-    )
+    return ResponseMessage(message='Successfully Added Task', data={'room_id': real_room_id})
 
 
 @router.delete('', response_model=ResponseMessage)
@@ -258,9 +214,7 @@ async def remove_all_tasks() -> ResponseMessage:
     return ResponseMessage(message='All tasks have been removed')
 
 
-@router.delete(
-    '/{room_id}', response_model=ResponseMessage, responses={**not_found_responses}
-)
+@router.delete('/{room_id}', response_model=ResponseMessage, responses={**not_found_responses})
 async def remove_task(room_id: int) -> ResponseMessage:
     await app.remove_task(room_id)
     return ResponseMessage(message='The task has been removed')

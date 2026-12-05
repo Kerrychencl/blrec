@@ -28,9 +28,6 @@ __all__ = (
     'get_thread_session',
 )
 
-# fMP4 HLS nodes verified to accept each other's signatures (from Bilibili-thread-ripper).
-# Candidates are still probed/verified per stream and permanently banned on HTTP 403
-# for the lifetime of that stream directory.
 KNOWN_FMP4_HOSTS: Tuple[str, ...] = (
     'd1--cn-gotcha204.bilivideo.com',
     'd1--cn-gotcha208.bilivideo.com',
@@ -45,13 +42,11 @@ _P2P_HOST_RE = re.compile(
     r'(?:^|\.)(?:mcdn\.bilivideo\.(?:com|cn|net)|szbdyd\.com|nexusedgeio\.com|ahdohpiechei\.com)$',
     re.IGNORECASE,
 )
-
 _thread_local = threading.local()
 
 
 def is_multi_cdn_enabled() -> bool:
-    val = os.environ.get('BLREC_MULTI_CDN', '1').strip().lower()
-    return val not in ('0', 'false', 'off', 'no')
+    return os.environ.get('BLREC_MULTI_CDN', '1').strip().lower() not in ('0', 'false', 'off', 'no')
 
 
 def hostname_of(url: str) -> str:
@@ -82,28 +77,20 @@ def is_overseas_host(host: str) -> bool:
 
 def is_p2p_host(host: str) -> bool:
     h = (host or '').lower()
-    if not h:
-        return False
-    first_label = h.split('.', 1)[0]
-    return bool(_P2P_HOST_RE.search(h)) or ('302' in first_label)
+    return bool(h) and (bool(_P2P_HOST_RE.search(h)) or ('302' in h.split('.', 1)[0]))
 
 
 def is_fmp4_bilivideo_url(url: str) -> bool:
     try:
-        parts = urlsplit(url)
-        host = (parts.hostname or '').lower()
-        return (
-            parts.scheme in ('http', 'https')
-            and bool(_LIVE_HOST_RE.search(host))
-            and '/live-bvc/' in parts.path
-        )
+        p = urlsplit(url)
+        return p.scheme in ('http', 'https') and bool(_LIVE_HOST_RE.search((p.hostname or '').lower())) and '/live-bvc/' in p.path
     except Exception:
         return False
 
 
 def swap_host(url: str, host: str) -> str:
-    parts = urlsplit(url)
-    return urlunsplit((parts.scheme, host, parts.path, parts.query, parts.fragment))
+    p = urlsplit(url)
+    return urlunsplit((p.scheme, host, p.path, p.query, p.fragment))
 
 
 def get_thread_session() -> requests.Session:
@@ -166,13 +153,11 @@ class MultiCDNHostPool:
             self._health[h] = item
         return item
 
-    def add(
-        self,
-        host: str,
-        *,
-        proven: bool = False,
-        playlist_url: Optional[str] = None,
-    ) -> None:
+    @staticmethod
+    def _is_healthy(item: Optional[_HostHealth], now: float) -> bool:
+        return item is not None and item.proven and not item.banned and item.blocked_until <= now
+
+    def add(self, host: str, *, proven: bool = False, playlist_url: Optional[str] = None) -> None:
         h = (host or '').strip().lower()
         if not h:
             return
@@ -203,13 +188,12 @@ class MultiCDNHostPool:
 
         for cand_url in candidate_urls:
             h = hostname_of(cand_url)
-            if not h or is_p2p_host(h):
-                continue
-            self.add(
-                h,
-                proven=(h == origin_host),
-                playlist_url=cand_url if '.m3u8' in cand_url else None,
-            )
+            if h and not is_p2p_host(h):
+                self.add(
+                    h,
+                    proven=(h == origin_host),
+                    playlist_url=cand_url if '.m3u8' in cand_url else None,
+                )
 
         if include_known_fmp4 and is_fmp4_bilivideo_url(origin_url):
             for h in KNOWN_FMP4_HOSTS:
@@ -230,14 +214,9 @@ class MultiCDNHostPool:
         age = max(0.0, now - item.slow_penalty_at)
         decayed = item.slow_penalty_ms * (0.5 ** (age / self._SLOW_PENALTY_HALF_LIFE_SEC))
         if decayed < 10.0:
-            item.slow_penalty_ms = 0.0
-            item.slow_penalty_at = 0.0
+            item.slow_penalty_ms = item.slow_penalty_at = 0.0
             return 0.0
         return decayed
-
-    def _effective_fb_ms(self, item: _HostHealth, now: float) -> float:
-        base = item.fb_ms if item.fb_ms > 0 else 1e9
-        return base + self._current_penalty_ms(item, now)
 
     def _effective_score_ms(
         self, item: _HostHealth, now: float, *, has_measured_segments: bool
@@ -246,9 +225,7 @@ class MultiCDNHostPool:
         if item.total_ms > 0:
             return item.total_ms + penalty
         if item.fb_ms > 0:
-            if has_measured_segments:
-                return item.fb_ms + 400.0 + penalty
-            return item.fb_ms + penalty
+            return item.fb_ms + (400.0 if has_measured_segments else 0.0) + penalty
         return 1e9 + penalty
 
     def penalize_slow(self, host: str, elapsed_ms: float) -> float:
@@ -259,10 +236,7 @@ class MultiCDNHostPool:
         with self._lock:
             item = self._entry(h)
             prev = self._current_penalty_ms(item, now)
-            added = min(
-                self._SLOW_PENALTY_STEP_MAX_MS,
-                max(self._SLOW_PENALTY_STEP_MIN_MS, float(elapsed_ms) * 0.25),
-            )
+            added = min(self._SLOW_PENALTY_STEP_MAX_MS, max(self._SLOW_PENALTY_STEP_MIN_MS, float(elapsed_ms) * 0.25))
             item.slow_penalty_ms = min(self._SLOW_PENALTY_MAX_MS, prev + added)
             item.slow_penalty_at = now
             return item.slow_penalty_ms
@@ -283,43 +257,27 @@ class MultiCDNHostPool:
         with self._lock:
             item = self._entry(h)
             item.proven = True
-            item.banned = False
-            item.permanent_ban = False
-            item.banned_at = 0.0
-            item.empty_replies = 0
-            item.failures = 0
-            item.blocked_until = 0.0
+            item.banned = item.permanent_ban = False
+            item.banned_at = item.blocked_until = 0.0
+            item.empty_replies = item.failures = 0
             if item.slow_penalty_ms > 0.0:
                 remaining = self._current_penalty_ms(item, now) * 0.5
-                if remaining < 10.0:
-                    item.slow_penalty_ms = 0.0
-                    item.slow_penalty_at = 0.0
-                else:
-                    item.slow_penalty_ms = remaining
-                    item.slow_penalty_at = now
+                item.slow_penalty_ms = remaining if remaining >= 10.0 else 0.0
+                item.slow_penalty_at = now if remaining >= 10.0 else 0.0
             if fb_ms > 0:
                 item.fb_ms = item.fb_ms * 0.6 + fb_ms * 0.4 if item.fb_ms else fb_ms
             if not is_probe:
                 if total_ms > 0:
-                    item.total_ms = (
-                        item.total_ms * 0.6 + total_ms * 0.4 if item.total_ms else total_ms
-                    )
+                    item.total_ms = item.total_ms * 0.6 + total_ms * 0.4 if item.total_ms else total_ms
                     item.measured_segments += 1
                 if bps > 0:
                     item.bps = item.bps * 0.6 + bps * 0.4 if item.bps else bps
 
     def failure(
-        self,
-        host: str,
-        *,
-        received_bytes: int = 0,
-        status_code: Optional[int] = None,
+        self, host: str, *, received_bytes: int = 0, status_code: Optional[int] = None
     ) -> None:
         h = (host or '').lower()
-        if not h:
-            return
-        # 404 on a live segment may mean not yet produced or globally expired; do not ban host.
-        if status_code == 404:
+        if not h or status_code == 404:
             return
         now = self._now()
         with self._lock:
@@ -334,23 +292,17 @@ class MultiCDNHostPool:
             item.failures += 1
             if status_code == 403 and len(self._health) > 1:
                 if not item.permanent_ban:
-                    logger.debug(
-                        f'MultiCDN permanently banned host {h} for stream due to HTTP 403'
-                    )
-                item.banned = True
-                item.permanent_ban = True
+                    logger.debug(f'MultiCDN permanently banned host {h} for stream due to HTTP 403')
+                item.banned = item.permanent_ban = True
                 item.banned_at = now
                 return
-            backoff = min(20.0, 1.5 * (2 ** min(item.failures, 3)))
-            item.blocked_until = now + backoff
+            item.blocked_until = now + min(20.0, 1.5 * (2 ** min(item.failures, 3)))
             if received_bytes <= 0:
                 item.empty_replies += 1
                 if item.empty_replies >= 3 and not item.banned and len(self._health) > 1:
                     item.banned = True
                     item.banned_at = now
-                    logger.debug(
-                        f'MultiCDN temporarily banned host {h} after {item.empty_replies} empty failures'
-                    )
+                    logger.debug(f'MultiCDN temporarily banned host {h} after {item.empty_replies} empty failures')
 
     def _maybe_unban(self, now: float) -> None:
         for item in self._health.values():
@@ -361,10 +313,8 @@ class MultiCDNHostPool:
                 and (now - item.banned_at) >= self._UNBAN_COOLDOWN_SEC
             ):
                 item.banned = False
-                item.banned_at = 0.0
-                item.empty_replies = 0
-                item.failures = 0
-                item.blocked_until = 0.0
+                item.banned_at = item.blocked_until = 0.0
+                item.empty_replies = item.failures = 0
 
     def pick(self, count: int = 2) -> List[str]:
         now = self._now()
@@ -373,12 +323,12 @@ class MultiCDNHostPool:
             all_items = list(self._health.items())
             if not all_items:
                 return []
-            open_items = [
-                (h, it) for h, it in all_items if not it.banned and it.blocked_until <= now
-            ]
-            unbanned_items = [(h, it) for h, it in all_items if not it.banned]
-            non_perm_items = [(h, it) for h, it in all_items if not it.permanent_ban]
-            pool = open_items or unbanned_items or non_perm_items or all_items
+            pool = (
+                [(h, it) for h, it in all_items if not it.banned and it.blocked_until <= now]
+                or [(h, it) for h, it in all_items if not it.banned]
+                or [(h, it) for h, it in all_items if not it.permanent_ban]
+                or all_items
+            )
             has_measured = any(it.measured_segments > 0 for _, it in pool)
             prefer_ov = self._prefer_overseas
             pool.sort(
@@ -396,6 +346,55 @@ class MultiCDNHostPool:
             total = len(self._health)
         return self.pick(max(1, total))
 
+    def _pick_sticky(
+        self,
+        current_host: Optional[str],
+        limit: Optional[int],
+        *,
+        break_on_penalty: bool,
+        min_gain_ms: float,
+        max_ratio: float,
+    ) -> List[str]:
+        hosts = self.pick_all()
+        cur = (current_host or '').strip().lower()
+        clip = (lambda seq: seq[: max(1, limit)]) if limit is not None else (lambda seq: seq)
+        if not cur or len(hosts) <= 1 or cur == hosts[0] or cur not in hosts:
+            return clip(hosts)
+
+        now = self._now()
+        with self._lock:
+            cur_item = self._health.get(cur)
+            best_item = self._health.get(hosts[0])
+            if not self._is_healthy(cur_item, now) or (
+                break_on_penalty and self._current_penalty_ms(cur_item, now) > 0.0  # type: ignore[arg-type]
+            ):
+                return clip(hosts)
+            if (
+                self._prefer_overseas
+                and is_cn_host(cur)
+                and not is_cn_host(hosts[0])
+                and self._is_healthy(best_item, now)
+            ):
+                return clip(hosts)
+
+            has_measured = any(it.measured_segments > 0 for it in self._health.values())
+            score = lambda it: (
+                self._effective_score_ms(it, now, has_measured_segments=has_measured)
+                if it is not None and (it.total_ms > 0 or it.fb_ms > 0)
+                else 0.0
+            )
+            cur_score, best_score = score(cur_item), score(best_item)
+            if (
+                self._is_healthy(best_item, now)
+                and best_score > 0
+                and cur_score > 0
+                and (cur_score - best_score) >= min_gain_ms
+                and best_score <= cur_score * max_ratio
+            ):
+                return clip(hosts)
+
+        return clip([cur] + [h for h in hosts if h != cur])
+
     def pick_all_with_sticky(
         self,
         current_host: Optional[str],
@@ -404,58 +403,9 @@ class MultiCDNHostPool:
         max_ratio: float = 0.6,
     ) -> List[str]:
         """Return hosts keeping current_host first unless unhealthy or clearly slower."""
-        hosts = self.pick_all()
-        cur = (current_host or '').strip().lower()
-        if not cur or len(hosts) <= 1 or cur == hosts[0] or cur not in hosts:
-            return hosts
-
-        now = self._now()
-        with self._lock:
-            cur_item = self._health.get(cur)
-            best_item = self._health.get(hosts[0])
-            if (
-                cur_item is None
-                or cur_item.banned
-                or cur_item.blocked_until > now
-                or not cur_item.proven
-            ):
-                return hosts
-
-            if (
-                self._prefer_overseas
-                and is_cn_host(cur)
-                and not is_cn_host(hosts[0])
-                and best_item is not None
-                and best_item.proven
-                and not best_item.banned
-                and best_item.blocked_until <= now
-            ):
-                return hosts
-
-            has_measured = any(it.measured_segments > 0 for it in self._health.values())
-            cur_score = (
-                self._effective_score_ms(cur_item, now, has_measured_segments=has_measured)
-                if (cur_item.total_ms > 0 or cur_item.fb_ms > 0)
-                else 0.0
-            )
-            best_score = (
-                self._effective_score_ms(best_item, now, has_measured_segments=has_measured)
-                if best_item is not None and (best_item.total_ms > 0 or best_item.fb_ms > 0)
-                else 0.0
-            )
-            if (
-                best_item is not None
-                and best_item.proven
-                and not best_item.banned
-                and best_item.blocked_until <= now
-                and best_score > 0
-                and cur_score > 0
-                and (cur_score - best_score) >= min_gain_ms
-                and best_score <= cur_score * max_ratio
-            ):
-                return hosts
-
-        return [cur] + [h for h in hosts if h != cur]
+        return self._pick_sticky(
+            current_host, None, break_on_penalty=False, min_gain_ms=min_gain_ms, max_ratio=max_ratio
+        )
 
     def pick_with_sticky(
         self,
@@ -466,73 +416,21 @@ class MultiCDNHostPool:
         max_ratio: float = 0.6,
     ) -> List[str]:
         """Return up to `count` hosts, keeping current_host first unless penalized, unhealthy, or clearly slower."""
-        hosts = self.pick_all()
-        cur = (current_host or '').strip().lower()
-        limit = max(1, count)
-        if not cur or len(hosts) <= 1 or cur == hosts[0] or cur not in hosts:
-            return hosts[:limit]
+        return self._pick_sticky(
+            current_host, count, break_on_penalty=True, min_gain_ms=min_gain_ms, max_ratio=max_ratio
+        )
 
-        now = self._now()
-        with self._lock:
-            cur_item = self._health.get(cur)
-            best_item = self._health.get(hosts[0])
-            if (
-                cur_item is None
-                or cur_item.banned
-                or cur_item.blocked_until > now
-                or not cur_item.proven
-                or self._current_penalty_ms(cur_item, now) > 0.0
-            ):
-                return hosts[:limit]
-
-            if (
-                self._prefer_overseas
-                and is_cn_host(cur)
-                and not is_cn_host(hosts[0])
-                and best_item is not None
-                and best_item.proven
-                and not best_item.banned
-                and best_item.blocked_until <= now
-            ):
-                return hosts[:limit]
-
-            has_measured = any(it.measured_segments > 0 for it in self._health.values())
-            cur_score = (
-                self._effective_score_ms(cur_item, now, has_measured_segments=has_measured)
-                if (cur_item.total_ms > 0 or cur_item.fb_ms > 0)
-                else 0.0
-            )
-            best_score = (
-                self._effective_score_ms(best_item, now, has_measured_segments=has_measured)
-                if best_item is not None and (best_item.total_ms > 0 or best_item.fb_ms > 0)
-                else 0.0
-            )
-            if (
-                best_item is not None
-                and best_item.proven
-                and not best_item.banned
-                and best_item.blocked_until <= now
-                and best_score > 0
-                and cur_score > 0
-                and (cur_score - best_score) >= min_gain_ms
-                and best_score <= cur_score * max_ratio
-            ):
-                return hosts[:limit]
-
-        ordered = [cur] + [h for h in hosts if h != cur]
-        return ordered[:limit]
+    def _unproven_unlocked(self, now: float) -> List[str]:
+        return [
+            h
+            for h, it in self._health.items()
+            if not it.proven and not it.banned and h not in self._probed_hosts and now >= it.next_probe_at
+        ]
 
     def unproven(self) -> List[str]:
         now = self._now()
         with self._lock:
-            return [
-                h
-                for h, it in self._health.items()
-                if not it.proven
-                and not it.banned
-                and h not in self._probed_hosts
-                and now >= it.next_probe_at
-            ]
+            return self._unproven_unlocked(now)
 
     def probe_candidates_async(
         self,
@@ -544,19 +442,12 @@ class MultiCDNHostPool:
         with self._lock:
             if self._probing:
                 return
-            targets = [
-                h
-                for h, it in self._health.items()
-                if not it.proven
-                and not it.banned
-                and h not in self._probed_hosts
-                and now >= it.next_probe_at
-            ]
+            targets = self._unproven_unlocked(now)
             if not targets:
                 return
             self._probing = True
 
-        def _mark_probe_retryable(host: str, reason: str) -> None:
+        def _mark_retryable(host: str, reason: str) -> None:
             t_now = self._now()
             with self._lock:
                 item = self._entry(host)
@@ -569,22 +460,16 @@ class MultiCDNHostPool:
                     )
                 else:
                     self._probed_hosts.add(host)
-                    logger.debug(
-                        f'MultiCDN probe exhausted retries for {host} ({reason})'
-                    )
+                    logger.debug(f'MultiCDN probe exhausted retries for {host} ({reason})')
 
         def _probe_one(host: str) -> None:
             if stop_event and stop_event.is_set():
                 return
-            probe_url = swap_host(sample_url, host)
-            req_headers = dict(headers)
-            req_headers['Range'] = 'bytes=0-2047'
+            req_headers = {**headers, 'Range': 'bytes=0-2047'}
             t0 = self._now()
             try:
-                session = get_thread_session()
-                resp = session.get(probe_url, headers=req_headers, timeout=3)
-                status = resp.status_code
-                body_len = len(resp.content)
+                resp = get_thread_session().get(swap_host(sample_url, host), headers=req_headers, timeout=3)
+                status, body_len = resp.status_code, len(resp.content)
                 resp.close()
                 if status in (200, 206) and body_len > 0:
                     fb_ms = (self._now() - t0) * 1000.0
@@ -592,34 +477,26 @@ class MultiCDNHostPool:
                     with self._lock:
                         self._probed_hosts.add(host)
                     logger.debug(f'MultiCDN probe succeeded: {host} ({fb_ms:.0f} ms)')
-                elif status == 403:
-                    self.failure(host, received_bytes=body_len, status_code=status)
-                    with self._lock:
-                        self._probed_hosts.add(host)
-                    logger.debug(f'MultiCDN probe rejected permanently: {host} (HTTP 403)')
                 elif status == 404:
-                    _mark_probe_retryable(host, 'HTTP 404')
+                    _mark_retryable(host, 'HTTP 404')
                 else:
                     self.failure(host, received_bytes=body_len, status_code=status)
                     with self._lock:
                         self._probed_hosts.add(host)
-                    logger.debug(f'MultiCDN probe rejected: {host} (HTTP {status})')
+                    kind = 'rejected permanently' if status == 403 else 'rejected'
+                    logger.debug(f'MultiCDN probe {kind}: {host} (HTTP {status})')
             except Exception as e:
-                _mark_probe_retryable(host, repr(e))
+                _mark_retryable(host, repr(e))
 
         def _run_probes() -> None:
             try:
-                with ThreadPoolExecutor(
-                    max_workers=min(4, len(targets)),
-                    thread_name_prefix='MultiCDNProbe',
-                ) as pool:
+                with ThreadPoolExecutor(max_workers=min(4, len(targets)), thread_name_prefix='MultiCDNProbe') as pool:
                     list(pool.map(_probe_one, targets))
             finally:
                 with self._lock:
                     self._probing = False
 
-        t = threading.Thread(target=_run_probes, name='MultiCDNProbe', daemon=True)
-        t.start()
+        threading.Thread(target=_run_probes, name='MultiCDNProbe', daemon=True).start()
 
 
 class SharedCDNPool:
@@ -631,11 +508,7 @@ class SharedCDNPool:
         self._pool: MultiCDNHostPool = MultiCDNHostPool()
 
     def get_pool(
-        self,
-        url: str,
-        candidate_urls: Iterable[str] = (),
-        *,
-        include_known_fmp4: bool = True,
+        self, url: str, candidate_urls: Iterable[str] = (), *, include_known_fmp4: bool = True
     ) -> MultiCDNHostPool:
         url_dir = directory_of(url)
         with self._lock:
@@ -643,9 +516,5 @@ class SharedCDNPool:
                 self._current_dir = url_dir
                 self._pool = MultiCDNHostPool()
             pool = self._pool
-        pool.register_candidates(
-            url,
-            candidate_urls,
-            include_known_fmp4=include_known_fmp4,
-        )
+        pool.register_candidates(url, candidate_urls, include_known_fmp4=include_known_fmp4)
         return pool

@@ -10,6 +10,7 @@ from blrec.hls import operators as hls_ops
 from blrec.hls.cdn_pool import SharedCDNPool
 from blrec.hls.metadata_dumper import MetadataDumper
 from blrec.utils import operators as utils_ops
+from blrec.utils.mixins import bind_properties
 
 from . import operators as core_ops
 from .stream_recorder_impl import StreamRecorderImpl
@@ -46,7 +47,6 @@ class HLSStreamRecorderImpl(StreamRecorderImpl):
             filesize_limit=filesize_limit,
             duration_limit=duration_limit,
         )
-
         self._playlist_cdn_pool = SharedCDNPool()
         self._segment_cdn_pool = SharedCDNPool()
         self._playlist_fetcher = hls_ops.PlaylistFetcher(
@@ -58,10 +58,7 @@ class HLSStreamRecorderImpl(StreamRecorderImpl):
         )
         self._segment_dumper = hls_ops.SegmentDumper(self._path_provider)
         self._playlist_dumper = hls_ops.PlaylistDumper(self._segment_dumper)
-        self._ff_metadata_dumper = MetadataDumper(
-            self._segment_dumper, self._metadata_provider
-        )
-
+        self._ff_metadata_dumper = MetadataDumper(self._segment_dumper, self._metadata_provider)
         self._cutter = hls_ops.Cutter(self._playlist_dumper)
         self._limiter = hls_ops.Limiter(
             self._playlist_dumper,
@@ -70,15 +67,10 @@ class HLSStreamRecorderImpl(StreamRecorderImpl):
             duration_limit=duration_limit,
         )
         self._prober = hls_ops.Prober()
-        self._analyser = hls_ops.Analyser(
-            self._playlist_dumper, self._segment_dumper, self._prober
-        )
+        self._analyser = hls_ops.Analyser(self._playlist_dumper, self._segment_dumper, self._prober)
         self._dl_statistics = core_ops.SizedStatistics()
-
         self._recording_monitor = core_ops.RecordingMonitor(
-            live,
-            lambda: self._playlist_dumper.duration,
-            self._playlist_dumper.duration_updated,
+            live, lambda: self._playlist_dumper.duration, self._playlist_dumper.duration_updated
         )
 
         self._prober.profiles.subscribe(self._on_profile_updated)
@@ -91,22 +83,6 @@ class HLSStreamRecorderImpl(StreamRecorderImpl):
     @property
     def recording_path(self) -> Optional[str]:
         return self._segment_dumper.path
-
-    @property
-    def filesize_limit(self) -> int:
-        return self._limiter.filesize_limit
-
-    @filesize_limit.setter
-    def filesize_limit(self, value: int) -> None:
-        self._limiter.filesize_limit = value
-
-    @property
-    def duration_limit(self) -> int:
-        return self._limiter.duration_limit
-
-    @duration_limit.setter
-    def duration_limit(self, value: int) -> None:
-        self._limiter.duration_limit = value
 
     @property
     def metadata(self) -> Optional[hls_ops.MetaData]:
@@ -154,8 +130,9 @@ class HLSStreamRecorderImpl(StreamRecorderImpl):
                 )
                 .subscribe(
                     on_completed=self._on_completed,
-                    scheduler=NewThreadScheduler(
-                        self._thread_factory('HLSStreamRecorder')
-                    ),
+                    scheduler=NewThreadScheduler(self._thread_factory('HLSStreamRecorder')),
                 )
             )
+
+
+bind_properties(HLSStreamRecorderImpl, '_limiter', writable=('filesize_limit', 'duration_limit'))

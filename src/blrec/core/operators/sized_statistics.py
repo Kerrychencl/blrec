@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-from typing import Optional, Sized
+from typing import Sized
 
 from reactivex import Observable, abc
+
+from blrec.utils.mixins import bind_properties
+from blrec.utils.operators import pipe_operator
 
 from ..statistics import Statistics
 
@@ -13,18 +16,6 @@ class SizedStatistics:
     def __init__(self) -> None:
         self._statistics = Statistics()
 
-    @property
-    def count(self) -> int:
-        return self._statistics.count
-
-    @property
-    def rate(self) -> float:
-        return self._statistics.rate
-
-    @property
-    def elapsed(self) -> float:
-        return self._statistics.elapsed
-
     def freeze(self) -> None:
         self._statistics.freeze()
 
@@ -33,23 +24,16 @@ class SizedStatistics:
 
     def __call__(self, source: Observable[Sized]) -> Observable[Sized]:
         self.reset()
-        return self._calc(source)
 
-    def _calc(self, source: Observable[Sized]) -> Observable[Sized]:
-        def subscribe(
-            observer: abc.ObserverBase[Sized],
-            scheduler: Optional[abc.SchedulerBase] = None,
-        ) -> abc.DisposableBase:
-            def on_next(item: Sized) -> None:
-                self._statistics.submit(len(item))
-                observer.on_next(item)
+        def on_next(observer: abc.ObserverBase[Sized], item: Sized) -> None:
+            self._statistics.submit(len(item))
+            observer.on_next(item)
 
-            def on_completed() -> None:
-                self._statistics.freeze()
-                observer.on_completed()
+        def on_completed(observer: abc.ObserverBase[Sized]) -> None:
+            self._statistics.freeze()
+            observer.on_completed()
 
-            return source.subscribe(
-                on_next, observer.on_error, on_completed, scheduler=scheduler
-            )
+        return pipe_operator(source, on_next, on_completed=on_completed)
 
-        return Observable(subscribe)
+
+bind_properties(SizedStatistics, '_statistics', readonly=('count', 'rate', 'elapsed'))

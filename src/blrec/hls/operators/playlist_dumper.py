@@ -10,7 +10,8 @@ import m3u8
 from loguru import logger
 from m3u8.model import InitializationSection
 from reactivex import Observable, Subject, abc
-from reactivex.disposable import CompositeDisposable, Disposable, SerialDisposable
+
+from blrec.utils.operators import pipe_operator
 
 from ..helpler import sequence_number_of
 from .segment_dumper import SegmentDumper
@@ -24,22 +25,13 @@ class PlaylistDumper:
 
     def __init__(self, segment_dumper: SegmentDumper) -> None:
         self._segment_dumper = segment_dumper
-
-        def on_open(args: Tuple[str, int]) -> None:
-            self._open_file(*args)
-
-        def on_close(path: str) -> None:
-            self._close_file()
-            self._reset()
-
-        self._segment_dumper.file_opened.subscribe(on_open)
-        self._segment_dumper.file_closed.subscribe(on_close)
+        self._segment_dumper.file_opened.subscribe(lambda args: self._open_file(*args))
+        self._segment_dumper.file_closed.subscribe(lambda _: self._close_and_reset())
 
         self._file_opened: Subject[Tuple[str, int]] = Subject()
         self._file_closed: Subject[str] = Subject()
         self._duration_updated: Subject[float] = Subject()
         self._segments_lost: Subject[float] = Subject()
-
         self._reset()
 
     def _reset(self) -> None:
@@ -50,6 +42,10 @@ class PlaylistDumper:
         self._last_segment: Optional[m3u8.Segment] = None
         self._last_seq_num: Optional[int] = None
         self._num_of_segments_lost: int = 0
+
+    def _close_and_reset(self) -> None:
+        self._close_file()
+        self._reset()
 
     @property
     def path(self) -> str:
@@ -115,10 +111,9 @@ class PlaylistDumper:
         seg = self._make_segment(
             item.segment,
             self._video_file_name,
-            init_section_byterange=f'{len(init_item)}@{init_item.offset}',
-            segment_byterange=f'{len(item)}@{item.offset}',
+            f'{len(init_item)}@{init_item.offset}',
+            f'{len(item)}@{item.offset}',
         )
-
         curr_seq_num = sequence_number_of(item.segment.uri)
         if self._last_seq_num is not None:
             if self._last_seq_num + 1 != curr_seq_num:
@@ -127,8 +122,7 @@ class PlaylistDumper:
                 gap = curr_seq_num - self._last_seq_num - 1
                 if gap > self._MAX_REASONABLE_SEQ_GAP:
                     logger.warning(
-                        f'Ignoring abnormal sequence gap ({gap}): '
-                        f'{self._last_seq_num} -> {curr_seq_num}'
+                        f'Ignoring abnormal sequence gap ({gap}): {self._last_seq_num} -> {curr_seq_num}'
                     )
                 else:
                     try:
@@ -144,7 +138,6 @@ class PlaylistDumper:
         assert self._file is not None
         self._file.write(seg.dumps(self._last_segment) + '\n')
         self._file.flush()
-
         self._last_segment = seg
         self._last_seq_num = curr_seq_num
 
@@ -173,53 +166,48 @@ class PlaylistDumper:
     def _dump(
         self, source: Observable[Union[InitSectionData, SegmentData]]
     ) -> Observable[Union[InitSectionData, SegmentData]]:
-        def subscribe(
+        last_init_item: Optional[InitSectionData] = None
+
+        def on_next(
             observer: abc.ObserverBase[Union[InitSectionData, SegmentData]],
-            scheduler: Optional[abc.SchedulerBase] = None,
-        ) -> abc.DisposableBase:
-            disposed = False
-            subscription = SerialDisposable()
-            last_init_item: Optional[InitSectionData] = None
-
-            def on_next(item: Union[InitSectionData, SegmentData]) -> None:
-                nonlocal last_init_item
-                try:
-                    if isinstance(item, InitSectionData):
-                        self._dump_header(item)
-                        last_init_item = item
-                    else:
-                        assert last_init_item is not None
-                        self._dump_segment(last_init_item, item)
-                        self._update_duration(item.segment)
-                except Exception as e:
-                    self._close_file()
-                    self._reset()
-                    observer.on_error(e)
+            item: Union[InitSectionData, SegmentData],
+        ) -> None:
+            nonlocal last_init_item
+            try:
+                if isinstance(item, InitSectionData):
+                    self._dump_header(item)
+                    last_init_item = item
                 else:
-                    observer.on_next(item)
-
-            def on_completed() -> None:
-                self._close_file()
-                self._reset()
-                observer.on_completed()
-
-            def on_error(e: Exception) -> None:
-                self._close_file()
-                self._reset()
+                    assert last_init_item is not None
+                    self._dump_segment(last_init_item, item)
+                    self._update_duration(item.segment)
+            except Exception as e:
+                self._close_and_reset()
                 observer.on_error(e)
+            else:
+                observer.on_next(item)
 
-            def dispose() -> None:
-                nonlocal disposed
-                nonlocal last_init_item
-                disposed = True
-                last_init_item = None
-                self._close_file()
-                self._reset()
+        def on_completed(observer: abc.ObserverBase[Union[InitSectionData, SegmentData]]) -> None:
+            self._close_and_reset()
+            observer.on_completed()
 
-            subscription.disposable = source.subscribe(
-                on_next, on_error, on_completed, scheduler=scheduler
-            )
+        def on_error(observer: abc.ObserverBase[Union[InitSectionData, SegmentData]], e: Exception) -> None:
+            self._close_and_reset()
+            observer.on_error(e)
 
-            return CompositeDisposable(subscription, Disposable(dispose))
+        def on_subscribe() -> None:
+            nonlocal last_init_item
+            last_init_item = None
 
-        return Observable(subscribe)
+        def dispose() -> None:
+            on_subscribe()
+            self._close_and_reset()
+
+        return pipe_operator(
+            source,
+            on_next,
+            on_error=on_error,
+            on_completed=on_completed,
+            on_subscribe=on_subscribe,
+            on_dispose=dispose,
+        )

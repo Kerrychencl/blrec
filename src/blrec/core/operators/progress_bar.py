@@ -3,12 +3,12 @@ from __future__ import annotations
 import os
 from typing import Optional
 
-from reactivex import Observable, abc
-from reactivex.disposable import CompositeDisposable, Disposable, SerialDisposable
+from reactivex import abc
 from tqdm import tqdm
 
 from blrec.bili.live import Live
 from blrec.flv.operators.typing import FLVStream, FLVStreamItem
+from blrec.utils.operators import pipe_operator
 
 __all__ = ('ProgressBar',)
 
@@ -24,16 +24,13 @@ class ProgressBar:
         if self._pbar is not None:
             self._pbar.set_postfix_str(self._make_pbar_postfix())
 
+    def _close_pbar(self) -> None:
+        if self._pbar is not None:
+            self._pbar.close()
+            self._pbar = None
+
     def __call__(self, source: FLVStream) -> FLVStream:
-        return self._progress(source)
-
-    def _progress(self, source: FLVStream) -> FLVStream:
-        def subscribe(
-            observer: abc.ObserverBase[FLVStreamItem],
-            scheduler: Optional[abc.SchedulerBase] = None,
-        ) -> abc.DisposableBase:
-            subscription = SerialDisposable()
-
+        def on_subscribe() -> None:
             self._pbar = tqdm(
                 desc='Recording',
                 unit='B',
@@ -43,33 +40,18 @@ class ProgressBar:
                 disable=not DISPLAY_PROGRESS,
             )
 
-            def on_next(item: FLVStreamItem) -> None:
-                if self._pbar is not None:
-                    self._pbar.update(len(item))
-                observer.on_next(item)
+        def on_next(observer: abc.ObserverBase[FLVStreamItem], item: FLVStreamItem) -> None:
+            if self._pbar is not None:
+                self._pbar.update(len(item))
+            observer.on_next(item)
 
-            def on_completed() -> None:
-                if self._pbar is not None:
-                    self._pbar.close()
-                    self._pbar = None
-                observer.on_completed()
+        def on_completed(observer: abc.ObserverBase[FLVStreamItem]) -> None:
+            self._close_pbar()
+            observer.on_completed()
 
-            def dispose() -> None:
-                if self._pbar is not None:
-                    self._pbar.close()
-                    self._pbar = None
-
-            subscription.disposable = source.subscribe(
-                on_next, observer.on_error, on_completed, scheduler=scheduler
-            )
-
-            return CompositeDisposable(subscription, Disposable(dispose))
-
-        return Observable(subscribe)
+        return pipe_operator(
+            source, on_next, on_completed=on_completed, on_subscribe=on_subscribe, on_dispose=self._close_pbar
+        )
 
     def _make_pbar_postfix(self) -> str:
-        return '{room_id} - {user_name}: {room_title}'.format(
-            room_id=self._live.room_info.room_id,
-            user_name=self._live.user_info.name,
-            room_title=self._live.room_info.title,
-        )
+        return f'{self._live.room_info.room_id} - {self._live.user_info.name}: {self._live.room_info.title}'

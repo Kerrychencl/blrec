@@ -6,7 +6,6 @@ import m3u8
 from loguru import logger
 from reactivex import Observable, abc
 from reactivex import operators as ops
-from reactivex.disposable import CompositeDisposable, Disposable, SerialDisposable
 
 from blrec.core import operators as core_ops
 from blrec.utils import operators as utils_ops
@@ -36,101 +35,77 @@ class PlaylistResolver:
         self._last_sequence_number = None
         self._last_playlist_endlist = False
         self._after_endlist_reset = False
+        attempts = 0
 
-        def subscribe(
-            observer: abc.ObserverBase[m3u8.Segment],
-            scheduler: Optional[abc.SchedulerBase] = None,
-        ) -> abc.DisposableBase:
-            disposed = False
-            subscription = SerialDisposable()
+        def on_next(observer: abc.ObserverBase[m3u8.Segment], playlist: m3u8.M3U8) -> None:
+            nonlocal attempts
+            discontinuity = False
+            is_endlist = bool(playlist.is_endlist)
 
-            attempts: int = 0
-
-            def on_next(playlist: m3u8.M3U8) -> None:
-                nonlocal attempts
-                discontinuity = False
-
-                is_endlist = bool(playlist.is_endlist)
-                if self._after_endlist_reset:
-                    self._after_endlist_reset = False
-                    if is_endlist and not self._stream_url_resolver.is_room_living():
-                        logger.debug(
-                            'Skipping residual ENDLIST playlist after stream ended'
-                        )
-                        self._last_playlist_endlist = True
-                        attempts += 1
-                        if attempts > 3:
-                            attempts = 0
-                            observer.on_error(NoNewSegments())
-                        return
-
-                self._last_playlist_endlist = is_endlist
-                if is_endlist:
-                    logger.debug('Playlist ended')
-
-                if playlist.media_sequence < self._last_media_sequence:
-                    logger.warning(
-                        'Segments discontinuous: '
-                        f'last media sequence: {self._last_media_sequence}, '
-                        f'current media sequence: {playlist.media_sequence}'
-                    )
-                    discontinuity = True
-                    self._last_sequence_number = None
-                self._last_media_sequence = playlist.media_sequence
-
-                new_segments = []
-                for seg in playlist.segments:
-                    num = sequence_number_of(seg.uri)
-                    if self._last_sequence_number is not None:
-                        if num <= self._last_sequence_number:
-                            continue
-                        if num == self._last_sequence_number + 1:
-                            discontinuity = False
-                        else:
-                            logger.warning(
-                                'Segments discontinuous: '
-                                f'last sequence number: {self._last_sequence_number}, '
-                                f'current sequence number: {num}'
-                            )
-                            discontinuity = True
-                    seg.discontinuity = discontinuity
-                    seg.custom_parser_values['playlist'] = playlist
-                    new_segments.append(seg)
-                    self._last_sequence_number = num
-
-                if not new_segments:
+            if self._after_endlist_reset:
+                self._after_endlist_reset = False
+                if is_endlist and not self._stream_url_resolver.is_room_living():
+                    logger.debug('Skipping residual ENDLIST playlist after stream ended')
+                    self._last_playlist_endlist = True
                     attempts += 1
                     if attempts > 3:
                         attempts = 0
                         observer.on_error(NoNewSegments())
                     return
-                else:
+
+            self._last_playlist_endlist = is_endlist
+            if is_endlist:
+                logger.debug('Playlist ended')
+
+            if playlist.media_sequence < self._last_media_sequence:
+                logger.warning(
+                    f'Segments discontinuous: last media sequence: {self._last_media_sequence}, '
+                    f'current media sequence: {playlist.media_sequence}'
+                )
+                discontinuity = True
+                self._last_sequence_number = None
+            self._last_media_sequence = playlist.media_sequence
+
+            new_segments = []
+            for seg in playlist.segments:
+                num = sequence_number_of(seg.uri)
+                if self._last_sequence_number is not None:
+                    if num <= self._last_sequence_number:
+                        continue
+                    if num == self._last_sequence_number + 1:
+                        discontinuity = False
+                    else:
+                        logger.warning(
+                            f'Segments discontinuous: last sequence number: {self._last_sequence_number}, '
+                            f'current sequence number: {num}'
+                        )
+                        discontinuity = True
+                seg.discontinuity = discontinuity
+                seg.custom_parser_values['playlist'] = playlist
+                new_segments.append(seg)
+                self._last_sequence_number = num
+
+            if not new_segments:
+                attempts += 1
+                if attempts > 3:
                     attempts = 0
+                    observer.on_error(NoNewSegments())
+                return
+            attempts = 0
+            for seg in new_segments:
+                observer.on_next(seg)
 
-                for seg in new_segments:
-                    observer.on_next(seg)
+        def on_subscribe() -> None:
+            nonlocal attempts
+            attempts = 0
 
-            def dispose() -> None:
-                nonlocal disposed
-                disposed = True
-
-            subscription.disposable = source.subscribe(
-                on_next, observer.on_error, observer.on_completed, scheduler=scheduler
-            )
-
-            return CompositeDisposable(subscription, Disposable(dispose))
-
-        return Observable(subscribe)
+        return utils_ops.pipe_operator(source, on_next, on_subscribe=on_subscribe)  # type: ignore[arg-type, return-value]
 
     def _should_retry(self, exc: Exception) -> bool:
-        if isinstance(exc, NoNewSegments):
-            return True
-        else:
-            return False
+        return isinstance(exc, NoNewSegments)
 
     def _before_retry(self, exc: Exception) -> None:
-        if not isinstance(exc, NoNewSegments):
-            return
-        self._after_endlist_reset = self._last_playlist_endlist
-        logger.warning('No new segments received, trying to update the stream url.')
-        self._stream_url_resolver.reset()
+        if isinstance(exc, NoNewSegments):
+            self._after_endlist_reset = self._last_playlist_endlist
+            logger.warning('No new segments received, trying to update the stream url.')
+            self._stream_url_resolver.reset()

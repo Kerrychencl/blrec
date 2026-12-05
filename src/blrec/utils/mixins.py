@@ -4,7 +4,32 @@ import os
 import threading
 from abc import ABC, abstractmethod
 from concurrent.futures import Future
-from typing import Awaitable, TypeVar, final
+from typing import Any, Awaitable, Iterable, TypeVar, final
+
+
+def bind_properties(
+    cls: Any,
+    target: str,
+    readonly: Iterable[str] = (),
+    writable: Iterable[str] = (),
+) -> None:
+    for name in readonly:
+        setattr(
+            cls,
+            name,
+            property(lambda self, _t=target, _n=name: getattr(getattr(self, _t), _n)),
+        )
+    for name in writable:
+        setattr(
+            cls,
+            name,
+            property(
+                lambda self, _t=target, _n=name: getattr(getattr(self, _t), _n),
+                lambda self, val, _t=target, _n=name: setattr(
+                    getattr(self, _t), _n, val
+                ),
+            ),
+        )
 
 
 class SwitchableMixin(ABC):

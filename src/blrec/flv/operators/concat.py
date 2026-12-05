@@ -6,8 +6,9 @@ from typing import Callable, List, Optional, TypedDict, cast
 import attr
 from loguru import logger
 from reactivex import Observable, Subject, abc
-from reactivex.disposable import CompositeDisposable, Disposable, SerialDisposable
 from typing_extensions import TypeGuard
+
+from blrec.utils.operators import pipe_operator
 
 from ...utils.hash import cksum
 from ..common import (
@@ -30,28 +31,18 @@ __all__ = ('concat', 'JoinPointExtractor', 'JoinPoint', 'JoinPointData')
 @attr.s(auto_attribs=True, slots=True, frozen=True)
 class JoinPoint:
     seamless: bool
-    timestamp: float  # timestamp of next tag in milliseconds
-    crc32: str  # crc32 of the next tag
+    timestamp: float
+    crc32: str
 
     @classmethod
     def from_metadata_value(cls, value: JoinPointData) -> JoinPoint:
-        return cls(
-            timestamp=int(value['timestamp']),
-            seamless=value['seamless'],
-            crc32=value['crc32'],
-        )
+        return cls(timestamp=int(value['timestamp']), seamless=value['seamless'], crc32=value['crc32'])
 
     def to_metadata_value(self) -> JoinPointData:
-        return dict(
-            timestamp=float(self.timestamp), seamless=self.seamless, crc32=self.crc32
-        )
+        return dict(timestamp=float(self.timestamp), seamless=self.seamless, crc32=self.crc32)
 
     def __str__(self) -> str:
-        return 'seamless: {}, timestamp: {}, crc32: {}'.format(
-            'yes' if self.seamless else 'no',
-            format_timestamp(int(self.timestamp)),
-            self.crc32,
-        )
+        return f"seamless: {'yes' if self.seamless else 'no'}, timestamp: {format_timestamp(int(self.timestamp))}, crc32: {self.crc32}"
 
 
 class JoinPointData(TypedDict):
@@ -69,281 +60,160 @@ class ACTION(IntEnum):
     CONCAT_AND_GATHER = auto()
 
 
-def concat(
-    num_of_last_tags: int = 3, max_duration: int = 20_000
-) -> Callable[[FLVStream], FLVStream]:
-    """Concat FLV streams.
-
-    num_of_last_tags: Number of tags for determining whether or not tags are duplicated
-    max_duration: Max duration in milliseconds the duplicated tags might last
-    """
-
+def concat(num_of_last_tags: int = 3, max_duration: int = 20_000) -> Callable[[FLVStream], FLVStream]:
     def _concat(source: FLVStream) -> FLVStream:
-        def subscribe(
-            observer: abc.ObserverBase[FLVStreamItem],
-            scheduler: Optional[abc.SchedulerBase] = None,
-        ) -> abc.DisposableBase:
-            disposed = False
-            subscription = SerialDisposable()
+        delta = 0
+        action = ACTION.NOOP
+        last_tags: List[FlvTag] = []
+        gathered_tags: List[FlvTag] = []
+        last_flv_header: Optional[FlvHeader] = None
+        last_audio_hdr: Optional[AudioTag] = None
+        last_video_hdr: Optional[VideoTag] = None
 
-            delta: int = 0
-            action: ACTION = ACTION.NOOP
-            last_tags: List[FlvTag] = []
-            gathered_tags: List[FlvTag] = []
-            last_flv_header: Optional[FlvHeader] = None
-            last_audio_sequence_header: Optional[AudioTag] = None
-            last_video_sequence_header: Optional[VideoTag] = None
+        def reset() -> None:
+            nonlocal delta, action, last_tags, gathered_tags, last_flv_header, last_audio_hdr, last_video_hdr
+            delta, action = 0, ACTION.NOOP
+            last_tags, gathered_tags = [], []
+            last_flv_header = last_audio_hdr = last_video_hdr = None
 
-            def reset() -> None:
-                nonlocal delta
-                nonlocal action
-                nonlocal last_tags
-                nonlocal gathered_tags
-                nonlocal last_flv_header
-                nonlocal last_audio_sequence_header
-                nonlocal last_video_sequence_header
-                delta = 0
-                action = ACTION.NOOP
-                last_tags = []
-                gathered_tags = []
-                last_flv_header = None
-                last_audio_sequence_header = None
-                last_video_sequence_header = None
+        def update_last_tags(tag: FlvTag) -> None:
+            nonlocal last_audio_hdr, last_video_hdr
+            last_tags.append(tag)
+            if len(last_tags) > num_of_last_tags:
+                last_tags.pop(0)
+            if is_audio_sequence_header(tag):
+                last_audio_hdr = tag
+            elif is_video_sequence_header(tag):
+                last_video_hdr = tag
 
-            def update_last_tags(tag: FlvTag) -> None:
-                nonlocal last_audio_sequence_header, last_video_sequence_header
-                last_tags.append(tag)
-                if len(last_tags) > num_of_last_tags:
-                    last_tags.pop(0)
-                if is_audio_sequence_header(tag):
-                    last_audio_sequence_header = tag
-                elif is_video_sequence_header(tag):
-                    last_video_sequence_header = tag
+        def _check_seq_header(tag: FlvTag, prev: Optional[FlvTag], kind: str) -> None:
+            nonlocal action
+            if prev is None:
+                logger.debug(f'Cancel concat due to no last {kind} sequence header')
+                action = ACTION.CANCEL
+            elif not tag.is_the_same_as(prev):
+                logger.debug(f'Cancel concat due to {kind} sequence header changed')
+                action = ACTION.CANCEL
 
-            def gather_tags(tag: FlvTag) -> None:
-                nonlocal gathered_tags
-                nonlocal action
-                nonlocal last_audio_sequence_header, last_video_sequence_header
-                if is_audio_sequence_header(tag):
-                    if last_audio_sequence_header is None:
-                        logger.debug(
-                            'Cancel concat due to no last audio sequence header'
-                        )
-                        action = ACTION.CANCEL
-                    else:
-                        if not tag.is_the_same_as(last_audio_sequence_header):
-                            action = ACTION.CANCEL
-                            logger.debug(
-                                'Cancel concat due to audio sequence header changed'
-                            )
-                    last_audio_sequence_header = tag
-                elif is_video_sequence_header(tag):
-                    if last_video_sequence_header is None:
-                        logger.debug(
-                            'Cancel concat due to no last video sequence header'
-                        )
-                        action = ACTION.CANCEL
-                    else:
-                        if not tag.is_the_same_as(last_video_sequence_header):
-                            action = ACTION.CANCEL
-                            logger.debug(
-                                'Cancel concat due to video sequence header changed'
-                            )
-                    last_video_sequence_header = tag
-                gathered_tags.append(tag)
+        def gather_tags(tag: FlvTag) -> None:
+            nonlocal last_audio_hdr, last_video_hdr
+            if is_audio_sequence_header(tag):
+                _check_seq_header(tag, last_audio_hdr, 'audio')
+                last_audio_hdr = tag
+            elif is_video_sequence_header(tag):
+                _check_seq_header(tag, last_video_hdr, 'video')
+                last_video_hdr = tag
+            gathered_tags.append(tag)
 
-            def has_gathering_completed() -> bool:
-                # XXX: timestamp MUST start from 0 and continuous!
-                # put the correct and fix operator on upstream of this operator
-                # to ensure timestamp start from 0 and continuous!
-                return gathered_tags[-1].timestamp >= max_duration
-
-            def find_last_duplicated_tag(tags: List[FlvTag]) -> int:
-                logger.debug('Finding duplicated tags...')
-
-                last_out_tag = last_tags[-1]
-                logger.debug(f'The last output tag is {last_out_tag}')
-
-                for idx, tag in enumerate(tags):
-                    if not tag.is_the_same_as(last_out_tag):
-                        continue
-
-                    if not all(
-                        map(
-                            lambda t: t[0].is_the_same_as(t[1]),
-                            zip(
-                                tags[max(0, idx - (len(last_tags) - 1)) : idx],
-                                last_tags[:-1],
-                            ),
-                        )
-                    ):
-                        continue
-
+        def find_last_duplicated_tag(tags: List[FlvTag]) -> int:
+            logger.debug('Finding duplicated tags...')
+            last_out = last_tags[-1]
+            logger.debug(f'The last output tag is {last_out}')
+            for idx, tag in enumerate(tags):
+                if tag.is_the_same_as(last_out) and all(
+                    a.is_the_same_as(b)
+                    for a, b in zip(tags[max(0, idx - (len(last_tags) - 1)) : idx], last_tags[:-1])
+                ):
                     logger.debug(f'The last duplicated tag found at {idx} is {tag}')
                     return idx
+            logger.debug('No duplicated tag found')
+            return -1
 
-                logger.debug('No duplicated tag found')
-                return -1
+        def correct_ts(tag: FlvTag) -> FlvTag:
+            return tag if delta == 0 else tag.evolve(timestamp=tag.timestamp + delta)
 
-            def update_delta_duplicated(last_duplicated_tag: FlvTag) -> None:
-                nonlocal delta
-                delta = last_tags[-1].timestamp - last_duplicated_tag.timestamp
-
-            def update_delta_no_duplicated(first_data_tag: FlvTag) -> None:
-                nonlocal delta
-                delta = last_tags[-1].timestamp - first_data_tag.timestamp + 10
-
-            def correct_ts(tag: FlvTag) -> FlvTag:
-                if delta == 0:
-                    return tag
-                return tag.evolve(timestamp=tag.timestamp + delta)
-
-            def make_join_point_tag(next_tag: FlvTag, seamless: bool) -> ScriptTag:
+        def do_concat(observer: abc.ObserverBase[FLVStreamItem]) -> None:
+            nonlocal delta
+            logger.debug(
+                f'Concatenating... gathered {len(gathered_tags)} tags, total size: {sum(t.tag_size for t in gathered_tags)}'
+            )
+            tags = [t for t in gathered_tags if not is_metadata_tag(t) and not is_sequence_header(t)]
+            logger.debug(f'{len(tags)} data tags, total size: {sum(t.tag_size for t in tags)}')
+            if not tags:
+                return
+            if (index := find_last_duplicated_tag(tags)) >= 0:
+                seamless = True
+                delta = last_tags[-1].timestamp - tags[index].timestamp
+                tags = tags[index + 1 :]
+            else:
+                seamless = False
+                delta = last_tags[-1].timestamp - tags[0].timestamp + 10
+            logger.debug(f'Updated delta: {delta}, seamless: {seamless}')
+            if tags:
+                next_tag = correct_ts(tags[0])
                 assert next_tag.body
-                join_point = JoinPoint(
-                    seamless=seamless,
-                    timestamp=float(next_tag.timestamp),
-                    crc32=cksum(next_tag.body),
-                )
-                logger.debug(f'join point: {join_point}; next tag: {next_tag}')
-                script_data = ScriptData(
-                    name='onJoinPoint', value=attr.asdict(join_point)
-                )
-                script_tag = create_script_tag(script_data)
-                return script_tag
+                jp = JoinPoint(seamless=seamless, timestamp=float(next_tag.timestamp), crc32=cksum(next_tag.body))
+                logger.debug(f'join point: {jp}; next tag: {next_tag}')
+                observer.on_next(create_script_tag(ScriptData(name='onJoinPoint', value=attr.asdict(jp))))
+            for tag in tags:
+                tag = correct_ts(tag)
+                update_last_tags(tag)
+                observer.on_next(tag)
+            gathered_tags.clear()
 
-            def do_concat() -> None:
-                logger.debug(
-                    'Concatenating... gathered {} tags, total size: {}'.format(
-                        len(gathered_tags), sum(t.tag_size for t in gathered_tags)
-                    )
-                )
+        def do_cancel(observer: abc.ObserverBase[FLVStreamItem]) -> None:
+            logger.debug(
+                f'Cancelling... gathered {len(gathered_tags)} tags, total size: {sum(t.tag_size for t in gathered_tags)}'
+            )
+            assert last_flv_header is not None
+            observer.on_next(last_flv_header)
+            for tag in gathered_tags:
+                update_last_tags(tag)
+                observer.on_next(tag)
+            gathered_tags.clear()
 
-                tags = list(
-                    filter(
-                        lambda tag: not is_metadata_tag(tag)
-                        and not is_sequence_header(tag),
-                        gathered_tags,
-                    )
-                )
-                logger.debug(
-                    '{} data tags, total size: {}'.format(
-                        len(tags), sum(t.tag_size for t in tags)
-                    )
-                )
-
-                if not tags:
-                    return
-
-                if (index := find_last_duplicated_tag(tags)) >= 0:
-                    seamless = True
-                    update_delta_duplicated(tags[index])
-                    logger.debug(f'Updated delta: {delta}, seamless: {seamless}')
-                    tags = tags[index + 1 :]
+        def on_next(observer: abc.ObserverBase[FLVStreamItem], item: FLVStreamItem) -> None:
+            nonlocal action, last_flv_header
+            if isinstance(item, FlvHeader):
+                if last_flv_header is None:
+                    logger.debug('No operation needed for the first stream')
+                    last_flv_header, action = item, ACTION.NOOP
+                    observer.on_next(item)
                 else:
-                    seamless = False
-                    update_delta_no_duplicated(tags[0])
-                    logger.debug(f'Updated delta: {delta}, seamless: {seamless}')
+                    logger.debug('Gathering tags for deduplication...')
+                    last_flv_header = item
+                    action = ACTION.CONCAT_AND_GATHER if action == ACTION.GATHER else ACTION.GATHER
+                return
 
-                if tags:
-                    join_point_tag = make_join_point_tag(correct_ts(tags[0]), seamless)
-                    observer.on_next(join_point_tag)
-
-                for tag in tags:
-                    tag = correct_ts(tag)
-                    update_last_tags(tag)
-                    observer.on_next(tag)
-
-                gathered_tags.clear()
-
-            def do_cancel() -> None:
-                logger.debug(
-                    'Cancelling... gathered {} tags, total size: {}'.format(
-                        len(gathered_tags), sum(t.tag_size for t in gathered_tags)
-                    )
-                )
-                assert last_flv_header is not None
-                observer.on_next(last_flv_header)
-                for tag in gathered_tags:
-                    update_last_tags(tag)
-                    observer.on_next(tag)
-                gathered_tags.clear()
-
-            def on_next(item: FLVStreamItem) -> None:
-                nonlocal action
-                nonlocal last_flv_header
-
-                if isinstance(item, FlvHeader):
-                    if last_flv_header is None:
-                        logger.debug('No operation needed for the first stream')
-                        last_flv_header = item
-                        action = ACTION.NOOP
-                        observer.on_next(item)
-                    else:
-                        logger.debug('Gathering tags for deduplication...')
-                        last_flv_header = item
-                        if action == ACTION.GATHER:
-                            action = ACTION.CONCAT_AND_GATHER
-                        else:
-                            action = ACTION.GATHER
-                    return
-
-                tag = item
-
-                while True:
-                    if action == ACTION.NOOP:
-                        update_last_tags(tag)
-                        observer.on_next(tag)
-                        return
-
+            tag = item
+            while True:
+                if action in (ACTION.NOOP, ACTION.CORRECT):
                     if action == ACTION.CORRECT:
                         tag = correct_ts(tag)
-                        update_last_tags(tag)
-                        observer.on_next(tag)
+                    update_last_tags(tag)
+                    observer.on_next(tag)
+                    return
+                if action in (ACTION.CONCAT, ACTION.CONCAT_AND_GATHER):
+                    do_concat(observer)
+                    if action == ACTION.CONCAT_AND_GATHER:
+                        action = ACTION.GATHER
+                    else:
+                        action = ACTION.CORRECT
                         return
-
-                    if action in (ACTION.CONCAT, ACTION.CONCAT_AND_GATHER):
-                        do_concat()
-                        if action == ACTION.CONCAT_AND_GATHER:
-                            action = ACTION.GATHER
-                        else:
-                            action = ACTION.CORRECT
-                            return
-
-                    if action == ACTION.GATHER:
-                        gather_tags(tag)
-                        if action == ACTION.CANCEL:
-                            do_cancel()
-                            action = ACTION.NOOP
-                            return
-                        if has_gathering_completed():
-                            action = ACTION.CONCAT
-                            continue
-
-                    break
-
-            def on_completed() -> None:
                 if action == ACTION.GATHER:
-                    do_concat()
-                observer.on_completed()
+                    gather_tags(tag)
+                    if action == ACTION.CANCEL:
+                        do_cancel(observer)
+                        action = ACTION.NOOP
+                        return
+                    if gathered_tags[-1].timestamp >= max_duration:
+                        action = ACTION.CONCAT
+                        continue
+                break
 
-            def on_error(e: Exception) -> None:
-                if action == ACTION.GATHER:
-                    do_concat()
-                observer.on_error(e)
+        def on_completed(observer: abc.ObserverBase[FLVStreamItem]) -> None:
+            if action == ACTION.GATHER:
+                do_concat(observer)
+            observer.on_completed()
 
-            def dispose() -> None:
-                nonlocal disposed
-                disposed = True
-                reset()
+        def on_error(observer: abc.ObserverBase[FLVStreamItem], e: Exception) -> None:
+            if action == ACTION.GATHER:
+                do_concat(observer)
+            observer.on_error(e)
 
-            subscription.disposable = source.subscribe(
-                on_next, on_error, on_completed, scheduler=scheduler
-            )
-
-            return CompositeDisposable(subscription, Disposable(dispose))
-
-        return Observable(subscribe)
+        return pipe_operator(
+            source, on_next, on_error=on_error, on_completed=on_completed, on_subscribe=reset, on_dispose=reset
+        )
 
     return _concat
 
@@ -357,98 +227,62 @@ class JoinPointExtractor:
         return self._join_points
 
     def __call__(self, source: FLVStream) -> FLVStream:
-        return self._extract(source)
+        stream_index = -1
+        join_points: List[JoinPoint] = []
+        join_point_tag: Optional[ScriptTag] = None
 
-    def _extract(self, source: FLVStream) -> FLVStream:
-        def subscribe(
-            observer: abc.ObserverBase[FLVStreamItem],
-            scheduler: Optional[abc.SchedulerBase] = None,
-        ) -> abc.DisposableBase:
-            disposed = False
-            subscription = SerialDisposable()
+        def reset() -> None:
+            nonlocal stream_index, join_points, join_point_tag
+            stream_index, join_points, join_point_tag = -1, [], None
 
-            stream_index: int = -1
-            join_points: List[JoinPoint] = []
-            join_point_tag: Optional[ScriptTag] = None
+        def push() -> None:
+            self._join_points.on_next(join_points.copy())
 
-            def reset() -> None:
-                nonlocal stream_index, join_points, join_point_tag
-                stream_index = -1
-                join_points = []
+        def on_next(observer: abc.ObserverBase[FLVStreamItem], item: FLVStreamItem) -> None:
+            nonlocal stream_index, join_point_tag
+            if isinstance(item, FlvHeader):
+                stream_index += 1
+                if stream_index > 0:
+                    push()
+                    join_points.clear()
                 join_point_tag = None
-
-            def push_join_points() -> None:
-                self._join_points.on_next(join_points.copy())
-
-            def on_next(item: FLVStreamItem) -> None:
-                nonlocal stream_index
-                nonlocal join_point_tag
-
-                if isinstance(item, FlvHeader):
-                    stream_index += 1
-                    if stream_index > 0:
-                        push_join_points()
-                        join_points.clear()
-                    join_point_tag = None
-                    observer.on_next(item)
-                    return
-
-                if join_point_tag:
-                    join_point = self._make_join_point(join_point_tag, item)
-                    join_points.append(join_point)
-                    join_point_tag = None
-
-                if self._is_join_point_tag(item):
-                    join_point_tag = item
-                    return
-
                 observer.on_next(item)
+                return
+            if join_point_tag:
+                join_points.append(self._make_join_point(join_point_tag, item))
+                join_point_tag = None
+            if self._is_join_point_tag(item):
+                join_point_tag = item
+                return
+            observer.on_next(item)
 
-            def on_completed() -> None:
-                push_join_points()
-                observer.on_completed()
+        def on_completed(observer: abc.ObserverBase[FLVStreamItem]) -> None:
+            push()
+            observer.on_completed()
 
-            def on_error(e: Exception) -> None:
-                push_join_points()
-                observer.on_error(e)
+        def on_error(observer: abc.ObserverBase[FLVStreamItem], e: Exception) -> None:
+            push()
+            observer.on_error(e)
 
-            def dispose() -> None:
-                nonlocal disposed
-                disposed = True
-                push_join_points()
-                reset()
+        def dispose() -> None:
+            push()
+            reset()
 
-            subscription.disposable = source.subscribe(
-                on_next, on_error, on_completed, scheduler=scheduler
-            )
-
-            return CompositeDisposable(subscription, Disposable(dispose))
-
-        return Observable(subscribe)
+        return pipe_operator(
+            source, on_next, on_error=on_error, on_completed=on_completed, on_subscribe=reset, on_dispose=dispose
+        )
 
     def _is_join_point_tag(self, tag: FlvTag) -> TypeGuard[ScriptTag]:
-        if is_script_tag(tag):
-            script_data = parse_scriptdata(tag)
-            return script_data['name'] == 'onJoinPoint'
-        return False
+        return is_script_tag(tag) and parse_scriptdata(tag)['name'] == 'onJoinPoint'
 
-    def _make_join_point(
-        self, join_point_tag: ScriptTag, next_tag: FlvTag
-    ) -> JoinPoint:
-        script_data = parse_scriptdata(join_point_tag)
-        join_point_data = cast(JoinPointData, script_data['value'])
+    def _make_join_point(self, join_point_tag: ScriptTag, next_tag: FlvTag) -> JoinPoint:
+        jp_data = cast(JoinPointData, parse_scriptdata(join_point_tag)['value'])
         assert next_tag.body, next_tag
-        join_point = JoinPoint(
-            seamless=join_point_data['seamless'],
-            timestamp=next_tag.timestamp,
-            crc32=join_point_data['crc32'],
-        )
-        logger.debug(f'Extracted join point: {join_point}; next tag: {next_tag}')
-        if cksum(next_tag.body) != join_point_data['crc32']:
+        jp = JoinPoint(seamless=jp_data['seamless'], timestamp=next_tag.timestamp, crc32=jp_data['crc32'])
+        logger.debug(f'Extracted join point: {jp}; next tag: {next_tag}')
+        if cksum(next_tag.body) != jp_data['crc32']:
             logger.warning(
                 f'Timestamp of extracted join point may be incorrect\n'
-                f'join point data: {join_point_data}\n'
-                f'join point tag: {join_point_tag}\n'
-                f'next tag: {next_tag}\n'
+                f'join point data: {jp_data}\njoin point tag: {join_point_tag}\nnext tag: {next_tag}\n'
             )
-        return join_point
+        return jp

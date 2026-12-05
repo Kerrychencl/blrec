@@ -8,7 +8,7 @@ from blrec.bili.live_monitor import LiveMonitor
 from blrec.bili.typing import QualityNumber
 from blrec.flv import operators as flv_ops
 from blrec.flv.metadata_dumper import MetadataDumper
-from blrec.utils.mixins import SupportDebugMixin
+from blrec.utils.mixins import SupportDebugMixin, bind_properties
 
 from . import operators as core_ops
 from .stream_recorder_impl import StreamRecorderImpl
@@ -46,14 +46,9 @@ class FLVStreamRecorderImpl(StreamRecorderImpl, SupportDebugMixin):
             duration_limit=duration_limit,
         )
         self._init_for_debug(live.room_id)
-
-        self._stream_fetcher = core_ops.StreamFetcher(
-            live, self._session, read_timeout=read_timeout
-        )
-
+        self._stream_fetcher = core_ops.StreamFetcher(live, self._session, read_timeout=read_timeout)
         self._prober = flv_ops.Prober()
         self._dl_statistics = core_ops.StreamStatistics()
-
         self._stream_parser = core_ops.StreamParser(self._stream_param_holder)
         self._analyser = flv_ops.Analyser()
         self._injector = flv_ops.Injector(self._metadata_provider)
@@ -61,10 +56,7 @@ class FLVStreamRecorderImpl(StreamRecorderImpl, SupportDebugMixin):
         self._limiter = flv_ops.Limiter(filesize_limit, duration_limit)
         self._cutter = flv_ops.Cutter()
         self._dumper = flv_ops.Dumper(self._path_provider, buffer_size)
-        self._metadata_dumper = MetadataDumper(
-            self._dumper, self._analyser, self._join_point_extractor
-        )
-
+        self._metadata_dumper = MetadataDumper(self._dumper, self._analyser, self._join_point_extractor)
         self._recording_monitor = core_ops.RecordingMonitor(
             live, lambda: self._analyser.duration, self._analyser.duration_updated
         )
@@ -76,40 +68,8 @@ class FLVStreamRecorderImpl(StreamRecorderImpl, SupportDebugMixin):
         self._recording_monitor.recovered.subscribe(self._on_recording_recovered)
 
     @property
-    def read_timeout(self) -> int:
-        return self._stream_fetcher.read_timeout
-
-    @read_timeout.setter
-    def read_timeout(self, value: int) -> None:
-        self._stream_fetcher.read_timeout = value
-
-    @property
-    def buffer_size(self) -> int:
-        return self._dumper.buffer_size
-
-    @buffer_size.setter
-    def buffer_size(self, value: int) -> None:
-        self._dumper.buffer_size = value
-
-    @property
     def recording_path(self) -> Optional[str]:
         return self._dumper.path
-
-    @property
-    def filesize_limit(self) -> int:
-        return self._limiter.filesize_limit
-
-    @filesize_limit.setter
-    def filesize_limit(self, value: int) -> None:
-        self._limiter.filesize_limit = value
-
-    @property
-    def duration_limit(self) -> int:
-        return self._limiter.duration_limit
-
-    @duration_limit.setter
-    def duration_limit(self, value: int) -> None:
-        self._limiter.duration_limit = value
 
     @property
     def metadata(self) -> Optional[flv_ops.MetaData]:
@@ -156,8 +116,11 @@ class FLVStreamRecorderImpl(StreamRecorderImpl, SupportDebugMixin):
                 )
                 .subscribe(
                     on_completed=self._on_completed,
-                    scheduler=NewThreadScheduler(
-                        self._thread_factory('StreamRecorder')
-                    ),
+                    scheduler=NewThreadScheduler(self._thread_factory('StreamRecorder')),
                 )
             )
+
+
+bind_properties(FLVStreamRecorderImpl, '_stream_fetcher', writable=('read_timeout',))
+bind_properties(FLVStreamRecorderImpl, '_dumper', writable=('buffer_size',))
+bind_properties(FLVStreamRecorderImpl, '_limiter', writable=('filesize_limit', 'duration_limit'))

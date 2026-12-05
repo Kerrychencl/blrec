@@ -4,26 +4,19 @@ import asyncio
 import html
 import unicodedata
 from datetime import datetime, timedelta, timezone
-from typing import Any, AsyncIterator, Final, List
+from typing import Any, AsyncIterator, Final, List, Optional
 
 import aiofiles
 import attr
 from lxml import etree
 
-from .models import (
-    Danmu,
-    GiftSendRecord,
-    GuardBuyRecord,
-    Metadata,
-    SuperChatRecord,
-    UserToast,
-)
+from .models import Danmu, GiftSendRecord, GuardBuyRecord, Metadata, SuperChatRecord, UserToast
 from .typing import Element
 
 __all__ = 'DanmakuReader', 'DanmakuWriter'
 
 
-class DanmakuReader:  # TODO rewrite
+class DanmakuReader:
     def __init__(self, path: str) -> None:
         self._path = path
 
@@ -31,76 +24,54 @@ class DanmakuReader:  # TODO rewrite
         await self.init()
         return self
 
-    async def __aexit__(self, exc_type, exc, tb):  # type: ignore
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         pass
 
     async def init(self) -> None:
-        loop = asyncio.get_running_loop()
-        self._tree = await loop.run_in_executor(None, etree.parse, self._path)
+        self._tree = await asyncio.get_running_loop().run_in_executor(None, etree.parse, self._path)
 
     async def read_metadata(self) -> Metadata:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._read_metadata)
+        return await asyncio.get_running_loop().run_in_executor(None, self._read_metadata)
 
     async def read_danmus(self) -> AsyncIterator[Danmu]:
-        for elem in await self._get_danmu_elems():
+        elems: List[Element] = await asyncio.get_running_loop().run_in_executor(None, self._tree.xpath, '/i/d')
+        for elem in elems:
             yield self._make_danmu(elem)
 
     def _read_metadata(self) -> Metadata:
+        get = lambda name: self._tree.xpath(f'/i/metadata/{name}')[0].text
         return Metadata(
-            user_name=self._tree.xpath('/i/metadata/user_name')[0].text,
-            room_id=int(self._tree.xpath('/i/metadata/room_id')[0].text),
-            room_title=self._tree.xpath('/i/metadata/room_title')[0].text,
-            area=self._tree.xpath('/i/metadata/area')[0].text,
-            parent_area=self._tree.xpath('/i/metadata/parent_area')[0].text,
-            live_start_time=int(
-                datetime.fromisoformat(
-                    self._tree.xpath('/i/metadata/live_start_time')[0].text
-                ).timestamp()
-            ),
-            record_start_time=int(
-                datetime.fromisoformat(
-                    self._tree.xpath('/i/metadata/record_start_time')[0].text
-                ).timestamp()
-            ),
-            recorder=self._tree.xpath('/i/metadata/recorder')[0].text,
+            user_name=get('user_name'),
+            room_id=int(get('room_id')),
+            room_title=get('room_title'),
+            area=get('area'),
+            parent_area=get('parent_area'),
+            live_start_time=int(datetime.fromisoformat(get('live_start_time')).timestamp()),
+            record_start_time=int(datetime.fromisoformat(get('record_start_time')).timestamp()),
+            recorder=get('recorder'),
         )
 
-    async def _get_danmu_elems(self) -> List[Element]:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._tree.xpath, '/i/d')
-
     def _make_danmu(self, elem: Element) -> Danmu:
-        params = elem.get('p').split(',')
+        p = elem.get('p').split(',')
         return Danmu(
-            stime=float(params[0]),
-            mode=int(params[1]),
-            size=int(params[2]),
-            color=int(params[3]),
-            date=int(params[4]),
-            pool=int(params[5]),
-            uid_hash=params[6],
-            uid=elem.get('uid'),
-            uname=elem.get('user'),
-            dmid=int(params[7]),
-            text=elem.text,
+            stime=float(p[0]), mode=int(p[1]), size=int(p[2]), color=int(p[3]),
+            date=int(p[4]), pool=int(p[5]), uid_hash=p[6], uid=elem.get('uid'),
+            uname=elem.get('user'), dmid=int(p[7]), text=elem.text,
         )
 
 
 class DanmakuWriter:
-    _XML_HEAD: Final[
-        str
-    ] = """\
-<?xml version="1.0" encoding="UTF-8"?>
-<i>
-    <chatserver>chat.bilibili.com</chatserver>
-    <chatid>0</chatid>
-    <mission>0</mission>
-    <maxlimit>0</maxlimit>
-    <state>0</state>
-    <real_name>0</real_name>
-    <source>e-r</source>
-"""
+    _XML_HEAD: Final[str] = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<i>\n'
+        '    <chatserver>chat.bilibili.com</chatserver>\n'
+        '    <chatid>0</chatid>\n'
+        '    <mission>0</mission>\n'
+        '    <maxlimit>0</maxlimit>\n'
+        '    <state>0</state>\n'
+        '    <real_name>0</real_name>\n'
+        '    <source>e-r</source>\n'
+    )
 
     def __init__(self, path: str):
         self._path = path
@@ -109,12 +80,16 @@ class DanmakuWriter:
         await self.init()
         return self
 
-    async def __aexit__(self, exc_type, exc, tb):  # type: ignore
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         await self.complete()
 
     async def init(self) -> None:
         self._file = await aiofiles.open(self._path, 'wt', encoding='utf8')
         await self._file.write(self._XML_HEAD)
+
+    async def complete(self) -> None:
+        await self._file.write('</i>')
+        await self._file.close()
 
     async def write_metadata(self, metadata: Metadata) -> None:
         await self._file.write(self._serialize_metadata(metadata))
@@ -123,108 +98,69 @@ class DanmakuWriter:
         await self._file.write(self._serialize_danmu(danmu))
 
     async def write_user_toast(self, toast: UserToast) -> None:
-        await self._file.write(self._serialize_user_toast(toast))
+        await self._file.write(self._serialize_record('toast', toast, text_field='msg'))
 
     async def write_gift_send_record(self, record: GiftSendRecord) -> None:
-        await self._file.write(self._serialize_gift_send_record(record))
+        await self._file.write(self._serialize_record('gift', record))
 
     async def write_guard_buy_record(self, record: GuardBuyRecord) -> None:
-        await self._file.write(self._serialize_guard_buy_record(record))
+        await self._file.write(self._serialize_record('guard', record))
 
     async def write_super_chat_record(self, record: SuperChatRecord) -> None:
-        await self._file.write(self._serialize_super_chat_record(record))
-
-    async def complete(self) -> None:
-        await self._file.write('</i>')
-        await self._file.close()
+        await self._file.write(self._serialize_record('sc', record, text_field='message'))
 
     def _serialize_metadata(self, metadata: Metadata) -> str:
         tz = timezone(timedelta(hours=8))
-        ts = metadata.live_start_time
-        live_start_time = datetime.fromtimestamp(ts, tz).isoformat()
-        ts = metadata.record_start_time
-        record_start_time = datetime.fromtimestamp(ts, tz).isoformat()
-        return f"""\
-    <metadata>
-        <user_name>{html.escape(metadata.user_name)}</user_name>
-        <room_id>{metadata.room_id}</room_id>
-        <room_title>{html.escape(metadata.room_title)}</room_title>
-        <area>{html.escape(metadata.area)}</area>
-        <parent_area>{html.escape(metadata.parent_area)}</parent_area>
-        <live_start_time>{live_start_time}</live_start_time>
-        <record_start_time>{record_start_time}</record_start_time>
-        <recorder>{metadata.recorder}</recorder>
-    </metadata>
-"""
+        live_ts = datetime.fromtimestamp(metadata.live_start_time, tz).isoformat()
+        rec_ts = datetime.fromtimestamp(metadata.record_start_time, tz).isoformat()
+        return (
+            '    <metadata>\n'
+            f'        <user_name>{html.escape(metadata.user_name)}</user_name>\n'
+            f'        <room_id>{metadata.room_id}</room_id>\n'
+            f'        <room_title>{html.escape(metadata.room_title)}</room_title>\n'
+            f'        <area>{html.escape(metadata.area)}</area>\n'
+            f'        <parent_area>{html.escape(metadata.parent_area)}</parent_area>\n'
+            f'        <live_start_time>{live_ts}</live_start_time>\n'
+            f'        <record_start_time>{rec_ts}</record_start_time>\n'
+            f'        <recorder>{metadata.recorder}</recorder>\n'
+            '    </metadata>\n'
+        )
 
     def _serialize_danmu(self, dm: Danmu) -> str:
         attrib = {
-            'p': (
-                f'{dm.stime:.3f},{dm.mode},{dm.size},{dm.color},'
-                f'{dm.date},{dm.pool},{dm.uid_hash},{dm.dmid}'
-            ),
+            'p': f'{dm.stime:.3f},{dm.mode},{dm.size},{dm.color},{dm.date},{dm.pool},{dm.uid_hash},{dm.dmid}',
             'uid': str(dm.uid),
             'user': dm.uname,
         }
-
         try:
             elem = etree.Element('d', attrib=attrib)
         except ValueError:
-            # ValueError: All strings must be XML compatible: Unicode or ASCII,
-            # no NULL bytes or control characters
             attrib['user'] = remove_control_characters(dm.uname)
             elem = etree.Element('d', attrib=attrib)
-
         try:
             elem.text = dm.text
         except ValueError:
-            # ValueError: All strings must be XML compatible: Unicode or ASCII,
-            # no NULL bytes or control characters
             elem.text = remove_control_characters(dm.text)
-
         return '    ' + etree.tostring(elem, encoding='utf8').decode() + '\n'
 
-    def _serialize_user_toast(self, toast: UserToast) -> str:
-        attrib = attr.asdict(
-            toast,
-            filter=lambda a, v: a.name != 'msg',
-            value_serializer=record_value_serializer,
-        )
-        elem = etree.Element('toast', attrib=attrib)
-        elem.text = remove_control_characters(toast.msg)
-        return '    ' + etree.tostring(elem, encoding='utf8').decode() + '\n'
-
-    def _serialize_gift_send_record(self, record: GiftSendRecord) -> str:
-        attrib = attr.asdict(record, value_serializer=record_value_serializer)
-        elem = etree.Element('gift', attrib=attrib)
-        return '    ' + etree.tostring(elem, encoding='utf8').decode() + '\n'
-
-    def _serialize_guard_buy_record(self, record: GuardBuyRecord) -> str:
-        attrib = attr.asdict(record, value_serializer=record_value_serializer)
-        elem = etree.Element('guard', attrib=attrib)
-        return '    ' + etree.tostring(elem, encoding='utf8').decode() + '\n'
-
-    def _serialize_super_chat_record(self, record: SuperChatRecord) -> str:
+    def _serialize_record(self, tag: str, record: Any, *, text_field: Optional[str] = None) -> str:
         attrib = attr.asdict(
             record,
-            filter=lambda a, v: a.name != 'message',
+            filter=(lambda a, _v: a.name != text_field) if text_field else None,
             value_serializer=record_value_serializer,
         )
-        elem = etree.Element('sc', attrib=attrib)
-        elem.text = remove_control_characters(record.message)
+        elem = etree.Element(tag, attrib=attrib)
+        if text_field:
+            elem.text = remove_control_characters(getattr(record, text_field))
         return '    ' + etree.tostring(elem, encoding='utf8').decode() + '\n'
 
 
-def record_value_serializer(
-    instance: Any, attribute: attr.Attribute[Any], value: Any
-) -> Any:
+def record_value_serializer(instance: Any, attribute: attr.Attribute[Any], value: Any) -> Any:
     if attribute.name == 'ts':
         return f'{value:.3f}'
     if attribute.name == 'cointype':
         return '金瓜子' if value == 'gold' else '银瓜子'
-    if not isinstance(value, str):
-        value = str(value)
-    return remove_control_characters(value)
+    return remove_control_characters(value if isinstance(value, str) else str(value))
 
 
 def remove_control_characters(s: str) -> str:

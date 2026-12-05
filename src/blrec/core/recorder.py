@@ -12,17 +12,11 @@ from blrec.bili.live import Live
 from blrec.bili.live_monitor import LiveEventListener, LiveMonitor
 from blrec.bili.models import RoomInfo
 from blrec.bili.typing import QualityNumber, StreamFormat
-from blrec.core.typing import MetaData
 from blrec.event.event_emitter import EventEmitter, EventListener
-from blrec.flv.operators import StreamProfile
 from blrec.setting.typing import RecordingMode
-from blrec.utils.mixins import AsyncStoppableMixin
+from blrec.utils.mixins import AsyncStoppableMixin, bind_properties
 
-from .cover_downloader import (
-    CoverDownloader,
-    CoverDownloaderEventListener,
-    CoverSaveStrategy,
-)
+from .cover_downloader import CoverDownloader, CoverDownloaderEventListener, CoverSaveStrategy
 from .danmaku_dumper import DanmakuDumper, DanmakuDumperEventListener
 from .danmaku_receiver import DanmakuReceiver
 from .raw_danmaku_dumper import RawDanmakuDumper, RawDanmakuDumperEventListener
@@ -33,37 +27,16 @@ __all__ = 'RecorderEventListener', 'Recorder'
 
 
 class RecorderEventListener(EventListener):
-    async def on_recording_started(self, recorder: Recorder) -> None:
-        ...
-
-    async def on_recording_finished(self, recorder: Recorder) -> None:
-        ...
-
-    async def on_recording_cancelled(self, recorder: Recorder) -> None:
-        ...
-
-    async def on_video_file_created(self, recorder: Recorder, path: str) -> None:
-        ...
-
-    async def on_video_file_completed(self, recorder: Recorder, path: str) -> None:
-        ...
-
-    async def on_danmaku_file_created(self, recorder: Recorder, path: str) -> None:
-        ...
-
-    async def on_danmaku_file_completed(self, recorder: Recorder, path: str) -> None:
-        ...
-
-    async def on_raw_danmaku_file_created(self, recorder: Recorder, path: str) -> None:
-        ...
-
-    async def on_raw_danmaku_file_completed(
-        self, recorder: Recorder, path: str
-    ) -> None:
-        ...
-
-    async def on_cover_image_downloaded(self, recorder: Recorder, path: str) -> None:
-        ...
+    async def on_recording_started(self, recorder: Recorder) -> None: ...
+    async def on_recording_finished(self, recorder: Recorder) -> None: ...
+    async def on_recording_cancelled(self, recorder: Recorder) -> None: ...
+    async def on_video_file_created(self, recorder: Recorder, path: str) -> None: ...
+    async def on_video_file_completed(self, recorder: Recorder, path: str) -> None: ...
+    async def on_danmaku_file_created(self, recorder: Recorder, path: str) -> None: ...
+    async def on_danmaku_file_completed(self, recorder: Recorder, path: str) -> None: ...
+    async def on_raw_danmaku_file_created(self, recorder: Recorder, path: str) -> None: ...
+    async def on_raw_danmaku_file_completed(self, recorder: Recorder, path: str) -> None: ...
+    async def on_cover_image_downloaded(self, recorder: Recorder, path: str) -> None: ...
 
 
 class Recorder(
@@ -109,7 +82,6 @@ class Recorder(
         self._danmaku_client = danmaku_client
         self._live_monitor = live_monitor
         self.save_raw_danmaku = save_raw_danmaku
-
         self._recording: bool = False
         self._stream_available: bool = False
 
@@ -128,7 +100,6 @@ class Recorder(
             filesize_limit=filesize_limit,
             duration_limit=duration_limit,
         )
-
         self._danmaku_receiver = DanmakuReceiver(live, danmaku_client)
         self._danmaku_dumper = DanmakuDumper(
             live,
@@ -144,12 +115,8 @@ class Recorder(
         self._raw_danmaku_dumper = RawDanmakuDumper(
             live, self._stream_recorder, self._raw_danmaku_receiver
         )
-
         self._cover_downloader = CoverDownloader(
-            live,
-            self._stream_recorder,
-            save_cover=save_cover,
-            cover_save_strategy=cover_save_strategy,
+            live, self._stream_recorder, save_cover=save_cover, cover_save_strategy=cover_save_strategy
         )
 
     @property
@@ -159,206 +126,6 @@ class Recorder(
     @property
     def recording(self) -> bool:
         return self._recording
-
-    @property
-    def stream_format(self) -> StreamFormat:
-        return self._stream_recorder.stream_format
-
-    @stream_format.setter
-    def stream_format(self, value: StreamFormat) -> None:
-        self._stream_recorder.stream_format = value
-
-    @property
-    def recording_mode(self) -> RecordingMode:
-        return self._stream_recorder.recording_mode
-
-    @recording_mode.setter
-    def recording_mode(self, value: RecordingMode) -> None:
-        self._stream_recorder.recording_mode = value
-
-    @property
-    def quality_number(self) -> QualityNumber:
-        return self._stream_recorder.quality_number
-
-    @quality_number.setter
-    def quality_number(self, value: QualityNumber) -> None:
-        self._stream_recorder.quality_number = value
-
-    @property
-    def fmp4_stream_timeout(self) -> int:
-        return self._stream_recorder.fmp4_stream_timeout
-
-    @fmp4_stream_timeout.setter
-    def fmp4_stream_timeout(self, value: int) -> None:
-        self._stream_recorder.fmp4_stream_timeout = value
-
-    @property
-    def real_stream_format(self) -> Optional[StreamFormat]:
-        return self._stream_recorder.real_stream_format
-
-    @property
-    def real_quality_number(self) -> Optional[QualityNumber]:
-        return self._stream_recorder.real_quality_number
-
-    @property
-    def buffer_size(self) -> int:
-        return self._stream_recorder.buffer_size
-
-    @buffer_size.setter
-    def buffer_size(self, value: int) -> None:
-        self._stream_recorder.buffer_size = value
-
-    @property
-    def read_timeout(self) -> int:
-        return self._stream_recorder.read_timeout
-
-    @read_timeout.setter
-    def read_timeout(self, value: int) -> None:
-        self._stream_recorder.read_timeout = value
-
-    @property
-    def disconnection_timeout(self) -> int:
-        return self._stream_recorder.disconnection_timeout
-
-    @disconnection_timeout.setter
-    def disconnection_timeout(self, value: int) -> None:
-        self._stream_recorder.disconnection_timeout = value
-
-    @property
-    def danmu_uname(self) -> bool:
-        return self._danmaku_dumper.danmu_uname
-
-    @danmu_uname.setter
-    def danmu_uname(self, value: bool) -> None:
-        self._danmaku_dumper.danmu_uname = value
-
-    @property
-    def record_gift_send(self) -> bool:
-        return self._danmaku_dumper.record_gift_send
-
-    @record_gift_send.setter
-    def record_gift_send(self, value: bool) -> None:
-        self._danmaku_dumper.record_gift_send = value
-
-    @property
-    def record_free_gifts(self) -> bool:
-        return self._danmaku_dumper.record_free_gifts
-
-    @record_free_gifts.setter
-    def record_free_gifts(self, value: bool) -> None:
-        self._danmaku_dumper.record_free_gifts = value
-
-    @property
-    def record_guard_buy(self) -> bool:
-        return self._danmaku_dumper.record_guard_buy
-
-    @record_guard_buy.setter
-    def record_guard_buy(self, value: bool) -> None:
-        self._danmaku_dumper.record_guard_buy = value
-
-    @property
-    def record_super_chat(self) -> bool:
-        return self._danmaku_dumper.record_super_chat
-
-    @record_super_chat.setter
-    def record_super_chat(self, value: bool) -> None:
-        self._danmaku_dumper.record_super_chat = value
-
-    @property
-    def save_cover(self) -> bool:
-        return self._cover_downloader.save_cover
-
-    @save_cover.setter
-    def save_cover(self, value: bool) -> None:
-        self._cover_downloader.save_cover = value
-
-    @property
-    def cover_save_strategy(self) -> CoverSaveStrategy:
-        return self._cover_downloader.cover_save_strategy
-
-    @cover_save_strategy.setter
-    def cover_save_strategy(self, value: CoverSaveStrategy) -> None:
-        self._cover_downloader.cover_save_strategy = value
-
-    @property
-    def stream_url(self) -> str:
-        return self._stream_recorder.stream_url
-
-    @property
-    def stream_host(self) -> str:
-        return self._stream_recorder.stream_host
-
-    @property
-    def dl_total(self) -> int:
-        return self._stream_recorder.dl_total
-
-    @property
-    def dl_rate(self) -> float:
-        return self._stream_recorder.dl_rate
-
-    @property
-    def rec_elapsed(self) -> float:
-        return self._stream_recorder.rec_elapsed
-
-    @property
-    def rec_total(self) -> int:
-        return self._stream_recorder.rec_total
-
-    @property
-    def rec_rate(self) -> float:
-        return self._stream_recorder.rec_rate
-
-    @property
-    def danmu_total(self) -> int:
-        return self._danmaku_dumper.danmu_total
-
-    @property
-    def danmu_rate(self) -> float:
-        return self._danmaku_dumper.danmu_rate
-
-    @property
-    def out_dir(self) -> str:
-        return self._stream_recorder.out_dir
-
-    @out_dir.setter
-    def out_dir(self, value: str) -> None:
-        self._stream_recorder.out_dir = value
-
-    @property
-    def path_template(self) -> str:
-        return self._stream_recorder.path_template
-
-    @path_template.setter
-    def path_template(self, value: str) -> None:
-        self._stream_recorder.path_template = value
-
-    @property
-    def filesize_limit(self) -> int:
-        return self._stream_recorder.filesize_limit
-
-    @filesize_limit.setter
-    def filesize_limit(self, value: int) -> None:
-        self._stream_recorder.filesize_limit = value
-
-    @property
-    def duration_limit(self) -> int:
-        return self._stream_recorder.duration_limit
-
-    @duration_limit.setter
-    def duration_limit(self, value: int) -> None:
-        self._stream_recorder.duration_limit = value
-
-    @property
-    def recording_path(self) -> Optional[str]:
-        return self._stream_recorder.recording_path
-
-    @property
-    def metadata(self) -> Optional[MetaData]:
-        return self._stream_recorder.metadata
-
-    @property
-    def stream_profile(self) -> StreamProfile:
-        return self._stream_recorder.stream_profile
 
     def get_recording_files(self) -> Iterator[str]:
         if self._stream_recorder.recording_path is not None:
@@ -434,12 +201,9 @@ class Recorder(
         await self._stop_recording()
 
     async def _do_start(self) -> None:
-        self._live_monitor.add_listener(self)
-        self._danmaku_dumper.add_listener(self)
-        self._raw_danmaku_dumper.add_listener(self)
-        self._cover_downloader.add_listener(self)
+        for emitter in (self._live_monitor, self._danmaku_dumper, self._raw_danmaku_dumper, self._cover_downloader):
+            emitter.add_listener(self)
         self._logger.debug('Started recorder')
-
         self._print_live_info()
         if self._live.is_living():
             self._stream_available = True
@@ -449,17 +213,14 @@ class Recorder(
 
     async def _do_stop(self) -> None:
         await self._stop_recording()
-        self._live_monitor.remove_listener(self)
-        self._danmaku_dumper.remove_listener(self)
-        self._raw_danmaku_dumper.remove_listener(self)
-        self._cover_downloader.remove_listener(self)
+        for emitter in (self._live_monitor, self._danmaku_dumper, self._raw_danmaku_dumper, self._cover_downloader):
+            emitter.remove_listener(self)
         self._logger.debug('Stopped recorder')
 
     async def _start_recording(self) -> None:
         if self._recording:
             return
         self._recording = True
-
         if self.save_raw_danmaku:
             self._raw_danmaku_dumper.enable()
             self._raw_danmaku_receiver.start()
@@ -479,7 +240,6 @@ class Recorder(
         if not self._recording:
             return
         self._recording = False
-
         await self._stream_recorder.stop()
         if self.save_raw_danmaku:
             self._raw_danmaku_dumper.disable()
@@ -497,8 +257,7 @@ class Recorder(
             await self._emit('recording_finished', self)
 
     async def _prepare(self) -> None:
-        live_start_time = self._live.room_info.live_start_time
-        self._danmaku_dumper.set_live_start_time(live_start_time)
+        self._danmaku_dumper.set_live_start_time(self._live.room_info.live_start_time)
         self._danmaku_dumper.clear_files()
         self._stream_recorder.clear_files()
 
@@ -506,46 +265,50 @@ class Recorder(
         self._logger.info('Waiting... until the live starts')
 
     def _print_live_info(self) -> None:
-        room_info = self._live.room_info
-        user_info = self._live.user_info
+        r, u = self._live.room_info, self._live.user_info
+        start = str(datetime.fromtimestamp(r.live_start_time)) if r.live_start_time > 0 else 'NULL'
+        self._logger.info(
+            f'\n================================== User Info ==================================\n'
+            f'user id          : {u.uid}\nuser name        : {u.name}\ngender           : {u.gender}\n'
+            f'---------------------------------- Room Info ----------------------------------\n'
+            f'title            : {r.title}\ncover            : {r.cover}\n'
+            f'online           : {humanize.intcomma(r.online)}\nlive status      : {r.live_status.name}\n'
+            f'live start time  : {start}\nroom id          : {r.room_id}\n'
+            f"short room id    : {r.short_room_id or 'NULL'}\narea id          : {r.area_id}\n"
+            f'area name        : {r.area_name}\nparent area id   : {r.parent_area_id}\n'
+            f'parent area name : {r.parent_area_name}\ntags             : {r.tags}\n'
+            f'description      :\n{r.description}\n'
+            f'===============================================================================\n'
+        )
 
-        if room_info.live_start_time > 0:
-            live_start_time = str(datetime.fromtimestamp(room_info.live_start_time))
-        else:
-            live_start_time = 'NULL'
+    def _print_changed_room_info(self, r: RoomInfo) -> None:
+        self._logger.info(
+            f'\n================================= Room Change =================================\n'
+            f'title            : {r.title}\narea id          ：{r.area_id}\n'
+            f'area name        : {r.area_name}\nparent area id   : {r.parent_area_id}\n'
+            f'parent area name : {r.parent_area_name}\n'
+            f'===============================================================================\n'
+        )
 
-        msg = f"""
-================================== User Info ==================================
-user id          : {user_info.uid}
-user name        : {user_info.name}
-gender           : {user_info.gender}
----------------------------------- Room Info ----------------------------------
-title            : {room_info.title}
-cover            : {room_info.cover}
-online           : {humanize.intcomma(room_info.online)}
-live status      : {room_info.live_status.name}
-live start time  : {live_start_time}
-room id          : {room_info.room_id}
-short room id    : {room_info.short_room_id or 'NULL'}
-area id          : {room_info.area_id}
-area name        : {room_info.area_name}
-parent area id   : {room_info.parent_area_id}
-parent area name : {room_info.parent_area_name}
-tags             : {room_info.tags}
-description      :
-{room_info.description}
-===============================================================================
-"""
-        self._logger.info(msg)
 
-    def _print_changed_room_info(self, room_info: RoomInfo) -> None:
-        msg = f"""
-================================= Room Change =================================
-title            : {room_info.title}
-area id          ：{room_info.area_id}
-area name        : {room_info.area_name}
-parent area id   : {room_info.parent_area_id}
-parent area name : {room_info.parent_area_name}
-===============================================================================
-"""
-        self._logger.info(msg)
+bind_properties(
+    Recorder,
+    '_stream_recorder',
+    readonly=(
+        'real_stream_format', 'real_quality_number', 'stream_url', 'stream_host',
+        'dl_total', 'dl_rate', 'rec_elapsed', 'rec_total', 'rec_rate',
+        'recording_path', 'metadata', 'stream_profile',
+    ),
+    writable=(
+        'stream_format', 'recording_mode', 'quality_number', 'fmp4_stream_timeout',
+        'buffer_size', 'read_timeout', 'disconnection_timeout',
+        'out_dir', 'path_template', 'filesize_limit', 'duration_limit',
+    ),
+)
+bind_properties(
+    Recorder,
+    '_danmaku_dumper',
+    readonly=('danmu_total', 'danmu_rate'),
+    writable=('danmu_uname', 'record_gift_send', 'record_free_gifts', 'record_guard_buy', 'record_super_chat'),
+)
+bind_properties(Recorder, '_cover_downloader', writable=('save_cover', 'cover_save_strategy'))

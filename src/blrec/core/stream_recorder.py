@@ -1,6 +1,6 @@
 import asyncio
 import time
-from typing import Iterator, Optional
+from typing import Iterator, Optional, Type
 
 from loguru import logger
 
@@ -8,15 +8,13 @@ from blrec.bili.live import Live
 from blrec.bili.live_monitor import LiveMonitor
 from blrec.bili.typing import QualityNumber, StreamFormat
 from blrec.event.event_emitter import EventEmitter
-from blrec.flv.operators import StreamProfile
 from blrec.setting.typing import RecordingMode
 from blrec.utils.libc import malloc_trim
-from blrec.utils.mixins import AsyncStoppableMixin
+from blrec.utils.mixins import AsyncStoppableMixin, bind_properties
 
 from .flv_stream_recorder_impl import FLVStreamRecorderImpl
 from .hls_stream_recorder_impl import HLSStreamRecorderImpl
-from .stream_recorder_impl import StreamRecorderEventListener
-from .typing import MetaData
+from .stream_recorder_impl import StreamRecorderEventListener, StreamRecorderImpl
 
 __all__ = 'StreamRecorder', 'StreamRecorderEventListener'
 
@@ -53,19 +51,8 @@ class StreamRecorder(
         self.recording_mode = recording_mode
         self.fmp4_stream_timeout = fmp4_stream_timeout
 
-        if stream_format == 'flv':
-            cls = FLVStreamRecorderImpl
-        elif stream_format == 'fmp4':
-            cls = HLSStreamRecorderImpl  # type: ignore
-        else:
-            self._logger.warning(
-                f'The specified stream format ({stream_format}) is '
-                'unsupported, will using the stream format (flv) instead.'
-            )
-            self.stream_format = 'flv'
-            cls = FLVStreamRecorderImpl
-
-        self._impl = cls(
+        cls = self._resolve_impl_class(stream_format, normalize_attr=True)
+        self._impl: StreamRecorderImpl = cls(
             live=live,
             live_monitor=live_monitor,
             out_dir=out_dir,
@@ -77,142 +64,30 @@ class StreamRecorder(
             filesize_limit=filesize_limit,
             duration_limit=duration_limit,
         )
-
         self._impl.add_listener(self)
 
-    @property
-    def stream_url(self) -> str:
-        return self._impl.stream_url
-
-    @property
-    def stream_host(self) -> str:
-        return self._impl.stream_host
-
-    @property
-    def record_start_time(self) -> Optional[int]:
-        return self._impl.record_start_time
-
-    @property
-    def stream_available_time(self) -> Optional[int]:
-        return self._impl.stream_available_time
-
-    @stream_available_time.setter
-    def stream_available_time(self, ts: Optional[int]) -> None:
-        self._impl.stream_available_time = ts
-
-    @property
-    def hls_stream_available_time(self) -> Optional[int]:
-        return self._impl.hls_stream_available_time
-
-    @hls_stream_available_time.setter
-    def hls_stream_available_time(self, ts: Optional[int]) -> None:
-        self._impl.hls_stream_available_time = ts
-
-    @property
-    def dl_total(self) -> int:
-        return self._impl.dl_total
-
-    @property
-    def dl_rate(self) -> float:
-        return self._impl.dl_rate
-
-    @property
-    def rec_elapsed(self) -> float:
-        return self._impl.rec_elapsed
-
-    @property
-    def rec_total(self) -> int:
-        return self._impl.rec_total
-
-    @property
-    def rec_rate(self) -> float:
-        return self._impl.rec_rate
-
-    @property
-    def out_dir(self) -> str:
-        return self._impl.out_dir
-
-    @out_dir.setter
-    def out_dir(self, value: str) -> None:
-        self._impl.out_dir = value
-
-    @property
-    def path_template(self) -> str:
-        return self._impl.path_template
-
-    @path_template.setter
-    def path_template(self, value: str) -> None:
-        self._impl.path_template = value
-
-    @property
-    def quality_number(self) -> QualityNumber:
-        return self._impl.quality_number
-
-    @quality_number.setter
-    def quality_number(self, value: QualityNumber) -> None:
-        self._impl.quality_number = value
+    def _resolve_impl_class(
+        self, stream_format: StreamFormat, *, normalize_attr: bool = False
+    ) -> Type[StreamRecorderImpl]:
+        if stream_format == 'flv':
+            return FLVStreamRecorderImpl
+        if stream_format == 'fmp4':
+            return HLSStreamRecorderImpl
+        self._logger.warning(
+            f'The specified stream format ({stream_format}) is '
+            'unsupported, will using the stream format (flv) instead.'
+        )
+        if normalize_attr:
+            self.stream_format = 'flv'
+        return FLVStreamRecorderImpl
 
     @property
     def real_stream_format(self) -> Optional[StreamFormat]:
-        if self.stopped:
-            return None
-        return self._impl.stream_format
+        return None if self.stopped else self._impl.stream_format
 
     @property
-    def real_quality_number(self) -> Optional[QualityNumber]:
-        return self._impl.real_quality_number
-
-    @property
-    def buffer_size(self) -> int:
-        return self._impl.buffer_size
-
-    @buffer_size.setter
-    def buffer_size(self, value: int) -> None:
-        self._impl.buffer_size = value
-
-    @property
-    def read_timeout(self) -> int:
-        return self._impl.read_timeout
-
-    @read_timeout.setter
-    def read_timeout(self, value: int) -> None:
-        self._impl.read_timeout = value
-
-    @property
-    def disconnection_timeout(self) -> int:
-        return self._impl.disconnection_timeout
-
-    @disconnection_timeout.setter
-    def disconnection_timeout(self, value: int) -> None:
-        self._impl.disconnection_timeout = value
-
-    @property
-    def filesize_limit(self) -> int:
-        return self._impl.filesize_limit
-
-    @filesize_limit.setter
-    def filesize_limit(self, value: int) -> None:
-        self._impl.filesize_limit = value
-
-    @property
-    def duration_limit(self) -> int:
-        return self._impl.duration_limit
-
-    @duration_limit.setter
-    def duration_limit(self, value: int) -> None:
-        self._impl.duration_limit = value
-
-    @property
-    def recording_path(self) -> Optional[str]:
-        return self._impl.recording_path
-
-    @property
-    def metadata(self) -> Optional[MetaData]:
-        return self._impl.metadata
-
-    @property
-    def stream_profile(self) -> StreamProfile:
-        return self._impl.stream_profile
+    def stopped(self) -> bool:
+        return self._impl.stopped
 
     def has_file(self) -> bool:
         return self._impl.has_file()
@@ -232,10 +107,6 @@ class StreamRecorder(
     def update_progress_bar_info(self) -> None:
         self._impl.update_progress_bar_info()
 
-    @property
-    def stopped(self) -> bool:
-        return self._impl.stopped
-
     async def _do_start(self) -> None:
         self.hls_stream_available_time = None
         stream_format = self.stream_format
@@ -248,22 +119,18 @@ class StreamRecorder(
                 )
                 stream_format = 'fmp4'
             self.hls_stream_available_time = self.stream_available_time
-        else:
-            if stream_format == 'fmp4':
-                self._logger.info('Waiting for the fmp4 stream becomes available...')
-                available = await self._wait_fmp4_stream()
-                if available:
-                    if self.stream_available_time is not None:
-                        self.hls_stream_available_time = (
-                            await self._live.get_timestamp()
-                        )
-                else:
-                    self._logger.warning(
-                        'The specified stream format (fmp4) is not available '
-                        f'in {self.fmp4_stream_timeout} seconcds, '
-                        'falling back to stream format (flv).'
-                    )
-                    stream_format = 'flv'
+        elif stream_format == 'fmp4':
+            self._logger.info('Waiting for the fmp4 stream becomes available...')
+            if await self._wait_fmp4_stream():
+                if self.stream_available_time is not None:
+                    self.hls_stream_available_time = await self._live.get_timestamp()
+            else:
+                self._logger.warning(
+                    'The specified stream format (fmp4) is not available '
+                    f'in {self.fmp4_stream_timeout} seconcds, '
+                    'falling back to stream format (flv).'
+                )
+                stream_format = 'flv'
 
         self._change_impl(stream_format)
         await self._impl.start()
@@ -278,9 +145,7 @@ class StreamRecorder(
     async def on_video_file_completed(self, path: str) -> None:
         await self._emit('video_file_completed', path)
 
-    async def on_stream_recording_interrupted(
-        self, timestamp: float, duration: float
-    ) -> None:
+    async def on_stream_recording_interrupted(self, timestamp: float, duration: float) -> None:
         await self._emit('stream_recording_interrupted', timestamp, duration)
 
     async def on_stream_recording_recovered(self, timestamp: float) -> None:
@@ -291,7 +156,7 @@ class StreamRecorder(
 
     async def _wait_fmp4_stream(self) -> bool:
         end_time = time.monotonic() + self.fmp4_stream_timeout
-        available = False  # debounce
+        available = False
         while True:
             try:
                 await self._impl._live.get_live_stream_url(stream_format='fmp4')
@@ -302,29 +167,16 @@ class StreamRecorder(
             else:
                 if available:
                     return True
-                else:
-                    available = True
+                available = True
             await asyncio.sleep(1)
 
     def _change_impl(self, stream_format: StreamFormat) -> None:
-        if stream_format == 'flv':
-            cls = FLVStreamRecorderImpl
-        elif stream_format == 'fmp4':
-            cls = HLSStreamRecorderImpl  # type: ignore
-        else:
-            self._logger.warning(
-                f'The specified stream format ({stream_format}) is '
-                'unsupported, will using the stream format (flv) instead.'
-            )
-            cls = FLVStreamRecorderImpl
-
+        cls = self._resolve_impl_class(stream_format)
         if self._impl.__class__ == cls:
             return
 
         self._impl.remove_listener(self)
-        stream_available_time = self._impl.stream_available_time
-        hls_stream_available_time = self._impl.hls_stream_available_time
-
+        sat, hls_sat = self._impl.stream_available_time, self._impl.hls_stream_available_time
         self._impl = cls(
             live=self._impl._live,
             live_monitor=self._impl._live_monitor,
@@ -337,9 +189,23 @@ class StreamRecorder(
             filesize_limit=self._impl.filesize_limit,
             duration_limit=self._impl.duration_limit,
         )
-
         self._impl.add_listener(self)
-        self._impl.stream_available_time = stream_available_time
-        self._impl.hls_stream_available_time = hls_stream_available_time
-
+        self._impl.stream_available_time = sat
+        self._impl.hls_stream_available_time = hls_sat
         self._logger.debug(f'Changed stream recorder impl to {cls.__name__}')
+
+
+bind_properties(
+    StreamRecorder,
+    '_impl',
+    readonly=(
+        'stream_url', 'stream_host', 'record_start_time', 'dl_total', 'dl_rate',
+        'rec_elapsed', 'rec_total', 'rec_rate', 'real_quality_number',
+        'recording_path', 'metadata', 'stream_profile',
+    ),
+    writable=(
+        'stream_available_time', 'hls_stream_available_time', 'out_dir', 'path_template',
+        'quality_number', 'buffer_size', 'read_timeout', 'disconnection_timeout',
+        'filesize_limit', 'duration_limit',
+    ),
+)

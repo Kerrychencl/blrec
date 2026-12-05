@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import io
-from typing import Any, Optional
+from typing import Any
 
 from reactivex import Observable, Subject, abc
+
+from blrec.utils.mixins import bind_properties
+from blrec.utils.operators import pipe_operator
 
 from ..statistics import Statistics
 
@@ -14,18 +17,6 @@ class StreamStatistics:
     def __init__(self) -> None:
         self._statistics = Statistics()
 
-    @property
-    def count(self) -> int:
-        return self._statistics.count
-
-    @property
-    def rate(self) -> float:
-        return self._statistics.rate
-
-    @property
-    def elapsed(self) -> float:
-        return self._statistics.elapsed
-
     def freeze(self) -> None:
         self._statistics.freeze()
 
@@ -34,27 +25,20 @@ class StreamStatistics:
 
     def __call__(self, source: Observable[io.RawIOBase]) -> Observable[io.RawIOBase]:
         self.reset()
-        return self._calc(source)
 
-    def _calc(self, source: Observable[io.RawIOBase]) -> Observable[io.RawIOBase]:
-        def subscribe(
-            observer: abc.ObserverBase[io.RawIOBase],
-            scheduler: Optional[abc.SchedulerBase] = None,
-        ) -> abc.DisposableBase:
-            def on_next(stream: io.RawIOBase) -> None:
-                calculable_stream = CalculableStream(stream)
-                calculable_stream.size_updates.subscribe(self._statistics.submit)
-                observer.on_next(calculable_stream)
+        def on_next(observer: abc.ObserverBase[io.RawIOBase], stream: io.RawIOBase) -> None:
+            calculable = CalculableStream(stream)
+            calculable.size_updates.subscribe(self._statistics.submit)
+            observer.on_next(calculable)
 
-            def on_completed() -> None:
-                self._statistics.freeze()
-                observer.on_completed()
+        def on_completed(observer: abc.ObserverBase[io.RawIOBase]) -> None:
+            self._statistics.freeze()
+            observer.on_completed()
 
-            return source.subscribe(
-                on_next, observer.on_error, on_completed, scheduler=scheduler
-            )
+        return pipe_operator(source, on_next, on_completed=on_completed)
 
-        return Observable(subscribe)
+
+bind_properties(StreamStatistics, '_statistics', readonly=('count', 'rate', 'elapsed'))
 
 
 class CalculableStream(io.RawIOBase):

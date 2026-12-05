@@ -8,19 +8,21 @@ from typing import TYPE_CHECKING, Any, Dict, Generic, List, Type, TypeVar
 import attr
 
 if TYPE_CHECKING:
-    from ..bili.models import UserInfo, RoomInfo
+    from ..bili.models import RoomInfo, UserInfo
     from ..disk_space.space_monitor import DiskUsage
 
 from ..exception import format_exception
 
 _D = TypeVar('_D', bound='BaseEventData')
 _E = TypeVar('_E')
-# XXX error: Invalid self argument ...
-# _E = TypeVar('_E', bound='BaseEvent[BaseEventData]')
 
 
 class BaseEventData(ABC):
     pass
+
+
+def value_serializer(instance: Any, attribute: Any, value: Any) -> Any:
+    return str(value) if isinstance(value, (uuid.UUID, datetime)) else value
 
 
 @attr.s(auto_attribs=True, slots=True, frozen=True, kw_only=True)
@@ -40,10 +42,15 @@ class BaseEvent(Generic[_D]):
         return attr.asdict(self, value_serializer=value_serializer)
 
 
-def value_serializer(instance, attribute, value):  # type: ignore
-    if isinstance(value, (uuid.UUID, datetime)):
-        return str(value)
-    return value
+def _make_event(name: str, data_cls: Type[_D]) -> Any:
+    return attr.make_class(
+        name,
+        {'type': attr.ib(default=name), 'data': attr.ib()},
+        bases=(BaseEvent,),
+        slots=True,
+        frozen=True,
+        kw_only=True,
+    )
 
 
 @attr.s(auto_attribs=True, slots=True, frozen=True)
@@ -52,163 +59,68 @@ class LiveBeganEventData(BaseEventData):
     room_info: RoomInfo
 
 
-@attr.s(auto_attribs=True, slots=True, frozen=True, kw_only=True)
-class LiveBeganEvent(BaseEvent[LiveBeganEventData]):
-    type: str = 'LiveBeganEvent'
-    data: LiveBeganEventData
-
-
 @attr.s(auto_attribs=True, slots=True, frozen=True)
 class LiveEndedEventData(LiveBeganEventData):
     pass
 
 
-@attr.s(auto_attribs=True, slots=True, frozen=True, kw_only=True)
-class LiveEndedEvent(BaseEvent[LiveEndedEventData]):
-    type: str = 'LiveEndedEvent'
-    data: LiveEndedEventData
-
-
 @attr.s(auto_attribs=True, slots=True, frozen=True)
-class RoomChangeEventData(BaseEventData):
+class _RoomInfoEventData(BaseEventData):
     room_info: RoomInfo
 
 
-@attr.s(auto_attribs=True, slots=True, frozen=True, kw_only=True)
-class RoomChangeEvent(BaseEvent[RoomChangeEventData]):
-    type: str = 'RoomChangeEvent'
-    data: RoomChangeEventData
-
-
 @attr.s(auto_attribs=True, slots=True, frozen=True)
-class RecordingStartedEventData(BaseEventData):
-    room_info: RoomInfo
-
-
-@attr.s(auto_attribs=True, slots=True, frozen=True, kw_only=True)
-class RecordingStartedEvent(BaseEvent[RecordingStartedEventData]):
-    type: str = 'RecordingStartedEvent'
-    data: RecordingStartedEventData
-
-
-@attr.s(auto_attribs=True, slots=True, frozen=True)
-class RecordingFinishedEventData(BaseEventData):
-    room_info: RoomInfo
-
-
-@attr.s(auto_attribs=True, slots=True, frozen=True, kw_only=True)
-class RecordingFinishedEvent(BaseEvent[RecordingFinishedEventData]):
-    type: str = 'RecordingFinishedEvent'
-    data: RecordingFinishedEventData
-
-
-@attr.s(auto_attribs=True, slots=True, frozen=True)
-class RecordingCancelledEventData(BaseEventData):
-    room_info: RoomInfo
-
-
-@attr.s(auto_attribs=True, slots=True, frozen=True, kw_only=True)
-class RecordingCancelledEvent(BaseEvent[RecordingCancelledEventData]):
-    type: str = 'RecordingCancelledEvent'
-    data: RecordingCancelledEventData
-
-
-@attr.s(auto_attribs=True, slots=True, frozen=True)
-class VideoFileCreatedEventData(BaseEventData):
+class _RoomPathEventData(BaseEventData):
     room_id: int
     path: str
 
 
-@attr.s(auto_attribs=True, slots=True, frozen=True, kw_only=True)
-class VideoFileCreatedEvent(BaseEvent[VideoFileCreatedEventData]):
-    type: str = 'VideoFileCreatedEvent'
-    data: VideoFileCreatedEventData
+class RoomChangeEventData(_RoomInfoEventData):
+    pass
 
 
-@attr.s(auto_attribs=True, slots=True, frozen=True)
-class VideoFileCompletedEventData(BaseEventData):
-    room_id: int
-    path: str
+class RecordingStartedEventData(_RoomInfoEventData):
+    pass
 
 
-@attr.s(auto_attribs=True, slots=True, frozen=True, kw_only=True)
-class VideoFileCompletedEvent(BaseEvent[VideoFileCompletedEventData]):
-    type: str = 'VideoFileCompletedEvent'
-    data: VideoFileCompletedEventData
+class RecordingFinishedEventData(_RoomInfoEventData):
+    pass
 
 
-@attr.s(auto_attribs=True, slots=True, frozen=True)
-class DanmakuFileCreatedEventData(BaseEventData):
-    room_id: int
-    path: str
+class RecordingCancelledEventData(_RoomInfoEventData):
+    pass
 
 
-@attr.s(auto_attribs=True, slots=True, frozen=True, kw_only=True)
-class DanmakuFileCreatedEvent(BaseEvent[DanmakuFileCreatedEventData]):
-    type: str = 'DanmakuFileCreatedEvent'
-    data: DanmakuFileCreatedEventData
+class VideoFileCreatedEventData(_RoomPathEventData):
+    pass
 
 
-@attr.s(auto_attribs=True, slots=True, frozen=True)
-class DanmakuFileCompletedEventData(BaseEventData):
-    room_id: int
-    path: str
+class VideoFileCompletedEventData(_RoomPathEventData):
+    pass
 
 
-@attr.s(auto_attribs=True, slots=True, frozen=True, kw_only=True)
-class DanmakuFileCompletedEvent(BaseEvent[DanmakuFileCompletedEventData]):
-    type: str = 'DanmakuFileCompletedEvent'
-    data: DanmakuFileCompletedEventData
+class DanmakuFileCreatedEventData(_RoomPathEventData):
+    pass
 
 
-@attr.s(auto_attribs=True, slots=True, frozen=True)
-class RawDanmakuFileCreatedEventData(BaseEventData):
-    room_id: int
-    path: str
+class DanmakuFileCompletedEventData(_RoomPathEventData):
+    pass
 
 
-@attr.s(auto_attribs=True, slots=True, frozen=True, kw_only=True)
-class RawDanmakuFileCreatedEvent(BaseEvent[RawDanmakuFileCreatedEventData]):
-    type: str = 'RawDanmakuFileCreatedEvent'
-    data: RawDanmakuFileCreatedEventData
+class RawDanmakuFileCreatedEventData(_RoomPathEventData):
+    pass
 
 
-@attr.s(auto_attribs=True, slots=True, frozen=True)
-class RawDanmakuFileCompletedEventData(BaseEventData):
-    room_id: int
-    path: str
+class RawDanmakuFileCompletedEventData(_RoomPathEventData):
+    pass
 
 
-@attr.s(auto_attribs=True, slots=True, frozen=True, kw_only=True)
-class RawDanmakuFileCompletedEvent(BaseEvent[RawDanmakuFileCompletedEventData]):
-    type: str = 'RawDanmakuFileCompletedEvent'
-    data: RawDanmakuFileCompletedEventData
+class CoverImageDownloadedEventData(_RoomPathEventData):
+    pass
 
 
-@attr.s(auto_attribs=True, slots=True, frozen=True)
-class CoverImageDownloadedEventData(BaseEventData):
-    room_id: int
-    path: str
-
-
-@attr.s(auto_attribs=True, slots=True, frozen=True, kw_only=True)
-class CoverImageDownloadedEvent(BaseEvent[CoverImageDownloadedEventData]):
-    type: str = 'CoverImageDownloadedEvent'
-    data: CoverImageDownloadedEventData
-
-
-@attr.s(auto_attribs=True, slots=True, frozen=True)
-class VideoPostprocessingCompletedEventData(BaseEventData):
-    room_id: int
-    path: str
-
-
-@attr.s(auto_attribs=True, slots=True, frozen=True, kw_only=True)
-class VideoPostprocessingCompletedEvent(
-    BaseEvent[VideoPostprocessingCompletedEventData]
-):
-    type: str = 'VideoPostprocessingCompletedEvent'
-    data: VideoPostprocessingCompletedEventData
+class VideoPostprocessingCompletedEventData(_RoomPathEventData):
+    pass
 
 
 @attr.s(auto_attribs=True, slots=True, frozen=True)
@@ -217,23 +129,11 @@ class PostprocessingCompletedEventData(BaseEventData):
     files: List[str]
 
 
-@attr.s(auto_attribs=True, slots=True, frozen=True, kw_only=True)
-class PostprocessingCompletedEvent(BaseEvent[PostprocessingCompletedEventData]):
-    type: str = 'PostprocessingCompletedEvent'
-    data: PostprocessingCompletedEventData
-
-
 @attr.s(auto_attribs=True, slots=True, frozen=True)
 class SpaceNoEnoughEventData(BaseEventData):
     path: str
     threshold: int
     usage: DiskUsage
-
-
-@attr.s(auto_attribs=True, slots=True, frozen=True, kw_only=True)
-class SpaceNoEnoughEvent(BaseEvent[SpaceNoEnoughEventData]):
-    type: str = 'SpaceNoEnoughEvent'
-    data: SpaceNoEnoughEventData
 
 
 @attr.s(auto_attribs=True, slots=True, frozen=True)
@@ -246,7 +146,20 @@ class ErrorData(BaseEventData):
         return cls(name=type(exc).__name__, detail=format_exception(exc))
 
 
-@attr.s(auto_attribs=True, slots=True, frozen=True, kw_only=True)
-class Error(BaseEvent[ErrorData]):
-    type: str = 'Error'
-    data: ErrorData
+LiveBeganEvent = _make_event('LiveBeganEvent', LiveBeganEventData)
+LiveEndedEvent = _make_event('LiveEndedEvent', LiveEndedEventData)
+RoomChangeEvent = _make_event('RoomChangeEvent', RoomChangeEventData)
+RecordingStartedEvent = _make_event('RecordingStartedEvent', RecordingStartedEventData)
+RecordingFinishedEvent = _make_event('RecordingFinishedEvent', RecordingFinishedEventData)
+RecordingCancelledEvent = _make_event('RecordingCancelledEvent', RecordingCancelledEventData)
+VideoFileCreatedEvent = _make_event('VideoFileCreatedEvent', VideoFileCreatedEventData)
+VideoFileCompletedEvent = _make_event('VideoFileCompletedEvent', VideoFileCompletedEventData)
+DanmakuFileCreatedEvent = _make_event('DanmakuFileCreatedEvent', DanmakuFileCreatedEventData)
+DanmakuFileCompletedEvent = _make_event('DanmakuFileCompletedEvent', DanmakuFileCompletedEventData)
+RawDanmakuFileCreatedEvent = _make_event('RawDanmakuFileCreatedEvent', RawDanmakuFileCreatedEventData)
+RawDanmakuFileCompletedEvent = _make_event('RawDanmakuFileCompletedEvent', RawDanmakuFileCompletedEventData)
+CoverImageDownloadedEvent = _make_event('CoverImageDownloadedEvent', CoverImageDownloadedEventData)
+VideoPostprocessingCompletedEvent = _make_event('VideoPostprocessingCompletedEvent', VideoPostprocessingCompletedEventData)
+PostprocessingCompletedEvent = _make_event('PostprocessingCompletedEvent', PostprocessingCompletedEventData)
+SpaceNoEnoughEvent = _make_event('SpaceNoEnoughEvent', SpaceNoEnoughEventData)
+Error = _make_event('Error', ErrorData)

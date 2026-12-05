@@ -2,41 +2,22 @@ import asyncio
 import os
 from abc import ABC, abstractmethod
 from datetime import datetime
-from typing import Final, Optional, Tuple
+from typing import Any, Dict, Final, Optional, Tuple
 
 import attr
 import humanize
 from liquid import Environment
 from liquid.filter import math_filter
+from loguru import logger
 from pkg_resources import resource_string
-from tenacity import (
-    AsyncRetrying,
-    retry_if_exception,
-    stop_after_delay,
-    wait_exponential,
-)
+from tenacity import AsyncRetrying, retry_if_exception, stop_after_delay, wait_exponential
 
-from ..event import (
-    Error,
-    ErrorData,
-    EventCenter,
-    LiveBeganEvent,
-    LiveEndedEvent,
-    SpaceNoEnoughEvent,
-)
+from ..event import Error, ErrorData, EventCenter, LiveBeganEvent, LiveEndedEvent, SpaceNoEnoughEvent
 from ..event.typing import Event
 from ..exception import ExceptionCenter, format_exception
 from ..setting.typing import MessageType
 from ..utils.mixins import SwitchableMixin
-from .providers import (
-    Bark,
-    EmailService,
-    MessagingProvider,
-    Pushdeer,
-    Pushplus,
-    Serverchan,
-    Telegram,
-)
+from .providers import Bark, EmailService, MessagingProvider, Pushdeer, Pushplus, Serverchan, Telegram
 
 __all__ = (
     'Notifier',
@@ -49,8 +30,21 @@ __all__ = (
     'BarkNotifier',
 )
 
+BEGAN_MESSAGE_TITLE: Final[str] = '{{ event.data.user_info.name }} 開播啦'
+ENDED_MESSAGE_TITLE: Final[str] = '{{ event.data.user_info.name }} 下播了'
+SPACE_MESSAGE_TITLE: Final[str] = '空間不足！'
+ERROR_MESSAGE_TITLE: Final[str] = '出錯了~'
 
-from loguru import logger
+_TEMPLATE_NAMES: Dict[str, Tuple[str, str]] = {
+    'began': (BEGAN_MESSAGE_TITLE, 'live-began'),
+    'ended': (ENDED_MESSAGE_TITLE, 'live-ended'),
+    'space': (SPACE_MESSAGE_TITLE, 'space-no-enough'),
+    'error': (ERROR_MESSAGE_TITLE, 'error'),
+}
+_TYPE_DIR_EXT: Dict[str, Tuple[str, str]] = {
+    'markdown': ('markdown', 'md'),
+    'html': ('html', 'html'),
+}
 
 
 class Notifier(SwitchableMixin, ABC):
@@ -75,15 +69,12 @@ class Notifier(SwitchableMixin, ABC):
         error_message_content: str = '',
     ) -> None:
         super().__init__()
-
         self._liquid_env = Environment()
         self._liquid_env.add_filter('intcomma', math_filter(humanize.intcomma))
         self._liquid_env.add_filter('naturalsize', math_filter(humanize.naturalsize))
         self._liquid_env.add_filter(
-            'datetimestring',
-            math_filter(lambda n: datetime.fromtimestamp(n).isoformat()),
+            'datetimestring', math_filter(lambda n: datetime.fromtimestamp(n).isoformat())
         )
-
         self.notify_began = notify_began
         self.notify_ended = notify_ended
         self.notify_space = notify_space
@@ -102,32 +93,24 @@ class Notifier(SwitchableMixin, ABC):
         self.error_message_content = error_message_content
 
     def _do_enable(self) -> None:
-        events = EventCenter.get_instance().events
-        self._event_subscription = events.subscribe(self._on_event)
-        exceptions = ExceptionCenter.get_instance().exceptions
-        self._exc_subscription = exceptions.subscribe(self._on_exception)
+        self._event_subscription = EventCenter.get_instance().events.subscribe(self._on_event)
+        self._exc_subscription = ExceptionCenter.get_instance().exceptions.subscribe(self._on_exception)
 
     def _do_disable(self) -> None:
         self._event_subscription.dispose()
         self._exc_subscription.dispose()
 
     def _on_event(self, event: Event) -> None:
-        if isinstance(event, LiveBeganEvent):
-            if self._should_notify_live_began(event):
-                self._notify_live_began(event)
-        elif isinstance(event, LiveEndedEvent):
-            if self._should_notify_live_ended(event):
-                self._notify_live_ended(event)
-        elif isinstance(event, SpaceNoEnoughEvent):
-            if self._should_notify_space_no_enough(event):
-                self._notify_space_no_enough(event)
-        else:
-            pass
+        if isinstance(event, LiveBeganEvent) and self._should_notify_live_began(event):
+            self._notify_live_began(event)
+        elif isinstance(event, LiveEndedEvent) and self._should_notify_live_ended(event):
+            self._notify_live_ended(event)
+        elif isinstance(event, SpaceNoEnoughEvent) and self._should_notify_space_no_enough(event):
+            self._notify_space_no_enough(event)
 
     def _on_exception(self, exc: BaseException) -> None:
         if self._should_notify_exception(exc):
-            error = Error.from_data(ErrorData.from_exc(exc))
-            self._notify_exception(error)
+            self._notify_exception(Error.from_data(ErrorData.from_exc(exc)))
 
     def _should_notify_live_began(self, event: LiveBeganEvent) -> bool:
         return self.notify_began
@@ -142,121 +125,79 @@ class Notifier(SwitchableMixin, ABC):
         return self.notify_error
 
     @abstractmethod
-    def _notify_live_began(self, event: LiveBeganEvent) -> None:
-        raise NotImplementedError
-
+    def _notify_live_began(self, event: LiveBeganEvent) -> None: ...
     @abstractmethod
-    def _notify_live_ended(self, event: LiveEndedEvent) -> None:
-        raise NotImplementedError
-
+    def _notify_live_ended(self, event: LiveEndedEvent) -> None: ...
     @abstractmethod
-    def _notify_space_no_enough(self, event: SpaceNoEnoughEvent) -> None:
-        raise NotImplementedError
-
+    def _notify_space_no_enough(self, event: SpaceNoEnoughEvent) -> None: ...
     @abstractmethod
-    def _notify_exception(self, event: Error) -> None:
-        raise NotImplementedError
-
+    def _notify_exception(self, event: Error) -> None: ...
     @abstractmethod
-    def _make_began_message(self, event: LiveBeganEvent) -> Tuple[str, str]:
-        raise NotImplementedError
-
+    def _make_began_message(self, event: LiveBeganEvent) -> Tuple[str, str]: ...
     @abstractmethod
-    def _make_ended_message(self, event: LiveEndedEvent) -> Tuple[str, str]:
-        raise NotImplementedError
-
+    def _make_ended_message(self, event: LiveEndedEvent) -> Tuple[str, str]: ...
     @abstractmethod
-    def _make_space_message(self, event: SpaceNoEnoughEvent) -> Tuple[str, str]:
-        raise NotImplementedError
-
+    def _make_space_message(self, event: SpaceNoEnoughEvent) -> Tuple[str, str]: ...
     @abstractmethod
-    def _make_error_message(self, event: Error) -> Tuple[str, str]:
-        raise NotImplementedError
-
-
-BEGAN_MESSAGE_TITLE: Final[str] = '{{ event.data.user_info.name }} 開播啦'
-ENDED_MESSAGE_TITLE: Final[str] = '{{ event.data.user_info.name }} 下播了'
-SPACE_MESSAGE_TITLE: Final[str] = '空間不足！'
-ERROR_MESSAGE_TITLE: Final[str] = '出錯了~'
+    def _make_error_message(self, event: Error) -> Tuple[str, str]: ...
 
 
 class MessageNotifier(Notifier, ABC):
     provider: MessagingProvider
+    _display_name: str = ''
+    _forced_template_type: Optional[MessageType] = None
+
+    def _do_enable(self) -> None:
+        super()._do_enable()
+        if self._display_name:
+            logger.debug(f'Enabled {self._display_name} notifier')
+
+    def _do_disable(self) -> None:
+        super()._do_disable()
+        if self._display_name:
+            logger.debug(f'Disabled {self._display_name} notifier')
 
     def _notify_live_began(self, event: LiveBeganEvent) -> None:
-        title, content = self._make_began_message(event)
-        self._send_message(title, content, self.began_message_type)
+        self._send_message(*self._make_began_message(event), self.began_message_type)
 
     def _notify_live_ended(self, event: LiveEndedEvent) -> None:
-        title, content = self._make_ended_message(event)
-        self._send_message(title, content, self.ended_message_type)
+        self._send_message(*self._make_ended_message(event), self.ended_message_type)
 
     def _notify_space_no_enough(self, event: SpaceNoEnoughEvent) -> None:
-        title, content = self._make_space_message(event)
-        self._send_message(title, content, self.space_message_type)
+        self._send_message(*self._make_space_message(event), self.space_message_type)
 
     def _notify_exception(self, event: Error) -> None:
-        title, content = self._make_error_message(event)
-        self._send_message(title, content, self.error_message_type)
+        self._send_message(*self._make_error_message(event), self.error_message_type)
+
+    def _render_message(self, kind: str, event: Any, fallback_title: str) -> Tuple[str, str]:
+        env = os.environ.copy()
+        event_dict = attr.asdict(event)
+        try:
+            title_tpl = getattr(self, f'_get_{kind}_message_title')()
+            content_tpl = getattr(self, f'_get_{kind}_message_content')()
+            title = self._liquid_env.from_string(title_tpl).render(event=event_dict, env=env)
+            content = self._liquid_env.from_string(content_tpl).render(event=event_dict, env=env)
+        except Exception as e:
+            logger.warning(f'Failed to render {kind} message template: {repr(e)}')
+            return fallback_title, format_exception(e)
+        return title, content
 
     def _make_began_message(self, event: LiveBeganEvent) -> Tuple[str, str]:
-        env = os.environ.copy()
-        try:
-            template = self._liquid_env.from_string(self._get_began_message_title())
-            title = template.render(event=attr.asdict(event), env=env)
-            template = self._liquid_env.from_string(self._get_began_message_content())
-            content = template.render(event=attr.asdict(event), env=env)
-        except Exception as e:
-            logger.warning(f'Failed to render began message template: {repr(e)}')
-            title = f'{event.data.user_info.name} 開播啦'
-            content = format_exception(e)
-        return title, content
+        return self._render_message('began', event, f'{event.data.user_info.name} 開播啦')
 
     def _make_ended_message(self, event: LiveEndedEvent) -> Tuple[str, str]:
-        env = os.environ.copy()
-        try:
-            template = self._liquid_env.from_string(self._get_ended_message_title())
-            title = template.render(event=attr.asdict(event), env=env)
-            template = self._liquid_env.from_string(self._get_ended_message_content())
-            content = template.render(event=attr.asdict(event), env=env)
-        except Exception as e:
-            logger.warning(f'Failed to render ended message template: {repr(e)}')
-            title = f'{event.data.user_info.name} 下播了'
-            content = format_exception(e)
-        return title, content
+        return self._render_message('ended', event, f'{event.data.user_info.name} 下播了')
 
     def _make_space_message(self, event: SpaceNoEnoughEvent) -> Tuple[str, str]:
-        env = os.environ.copy()
-        try:
-            template = self._liquid_env.from_string(self._get_space_message_title())
-            title = template.render(event=attr.asdict(event), env=env)
-            template = self._liquid_env.from_string(self._get_space_message_content())
-            content = template.render(event=attr.asdict(event), env=env)
-        except Exception as e:
-            logger.warning(f'Failed to render space message template: {repr(e)}')
-            title = '空間不足！'
-            content = format_exception(e)
-        return title, content
+        return self._render_message('space', event, '空間不足！')
 
     def _make_error_message(self, event: Error) -> Tuple[str, str]:
-        env = os.environ.copy()
-        try:
-            template = self._liquid_env.from_string(self._get_error_message_title())
-            title = template.render(event=attr.asdict(event), env=env)
-            template = self._liquid_env.from_string(self._get_error_message_content())
-            content = template.render(event=attr.asdict(event), env=env)
-        except Exception as e:
-            logger.warning(f'Failed to render error message template: {repr(e)}')
-            title = '出錯了~'
-            content = format_exception(e)
-        return title, content
+        return self._render_message('error', event, '出錯了~')
 
     def _send_message(self, title: str, content: str, msg_type: MessageType) -> None:
         asyncio.create_task(self._send_message_async(title, content, msg_type))
 
-    async def _send_message_async(
-        self, title: str, content: str, msg_type: MessageType
-    ) -> None:
+    async def _send_message_async(self, title: str, content: str, msg_type: MessageType) -> None:
         try:
             async for attempt in AsyncRetrying(
                 reraise=True,
@@ -267,152 +208,71 @@ class MessageNotifier(Notifier, ABC):
                 with attempt:
                     await self.provider.send_message(title, content, msg_type)
         except Exception as e:
-            logger.warning(
-                'Failed to send a message via {}: {}'.format(
-                    self.provider.__class__.__name__, repr(e)
-                )
-            )
+            logger.warning(f'Failed to send a message via {self.provider.__class__.__name__}: {repr(e)}')
+
+    def _get_message_title(self, kind: str) -> str:
+        return getattr(self, f'{kind}_message_title') or _TEMPLATE_NAMES[kind][0]
+
+    def _get_message_content(self, kind: str, msg_type: Optional[MessageType] = None) -> str:
+        custom: str = getattr(self, f'{kind}_message_content')
+        if custom:
+            return custom
+        mt = self._forced_template_type or msg_type or getattr(self, f'{kind}_message_type')
+        subdir, ext = _TYPE_DIR_EXT.get(mt, ('text', 'txt'))
+        relpath = f'../data/message_templates/{subdir}/{_TEMPLATE_NAMES[kind][1]}.{ext}'
+        return resource_string(__name__, relpath).decode('utf-8')
 
     def _get_began_message_title(self) -> str:
-        return self.began_message_title or BEGAN_MESSAGE_TITLE
+        return self._get_message_title('began')
 
     def _get_began_message_content(self, msg_type: Optional[MessageType] = None) -> str:
-        if self.began_message_content:
-            return self.began_message_content
-        msg_type = msg_type or self.began_message_type
-        if msg_type == 'markdown':
-            relpath = '../data/message_templates/markdown/live-began.md'
-        elif msg_type == 'html':
-            relpath = '../data/message_templates/html/live-began.html'
-        else:
-            relpath = '../data/message_templates/text/live-began.txt'
-        return resource_string(__name__, relpath).decode('utf-8')
+        return self._get_message_content('began', msg_type)
 
     def _get_ended_message_title(self) -> str:
-        return self.ended_message_title or ENDED_MESSAGE_TITLE
+        return self._get_message_title('ended')
 
     def _get_ended_message_content(self, msg_type: Optional[MessageType] = None) -> str:
-        if self.ended_message_content:
-            return self.ended_message_content
-        msg_type = msg_type or self.ended_message_type
-        if msg_type == 'markdown':
-            relpath = '../data/message_templates/markdown/live-ended.md'
-        elif msg_type == 'html':
-            relpath = '../data/message_templates/html/live-ended.html'
-        else:
-            relpath = '../data/message_templates/text/live-ended.txt'
-        return resource_string(__name__, relpath).decode('utf-8')
+        return self._get_message_content('ended', msg_type)
 
     def _get_space_message_title(self) -> str:
-        return self.space_message_title or SPACE_MESSAGE_TITLE
+        return self._get_message_title('space')
 
     def _get_space_message_content(self, msg_type: Optional[MessageType] = None) -> str:
-        if self.space_message_content:
-            return self.space_message_content
-        msg_type = msg_type or self.space_message_type
-        if msg_type == 'markdown':
-            relpath = '../data/message_templates/markdown/space-no-enough.md'
-        elif msg_type == 'html':
-            relpath = '../data/message_templates/html/space-no-enough.html'
-        else:
-            relpath = '../data/message_templates/text/space-no-enough.txt'
-        return resource_string(__name__, relpath).decode('utf-8')
+        return self._get_message_content('space', msg_type)
 
     def _get_error_message_title(self) -> str:
-        return self.error_message_title or ERROR_MESSAGE_TITLE
+        return self._get_message_title('error')
 
     def _get_error_message_content(self, msg_type: Optional[MessageType] = None) -> str:
-        if self.error_message_content:
-            return self.error_message_content
-        msg_type = msg_type or self.error_message_type
-        if msg_type == 'markdown':
-            relpath = '../data/message_templates/markdown/error.md'
-        elif msg_type == 'html':
-            relpath = '../data/message_templates/html/error.html'
-        else:
-            relpath = '../data/message_templates/text/error.txt'
-        return resource_string(__name__, relpath).decode('utf-8')
+        return self._get_message_content('error', msg_type)
 
 
 class EmailNotifier(MessageNotifier):
     provider = EmailService.get_instance()
-
-    def _do_enable(self) -> None:
-        super()._do_enable()
-        logger.debug('Enabled Email notifier')
-
-    def _do_disable(self) -> None:
-        super()._do_disable()
-        logger.debug('Disabled Email notifier')
+    _display_name = 'Email'
 
 
 class ServerchanNotifier(MessageNotifier):
     provider = Serverchan.get_instance()
-
-    def _do_enable(self) -> None:
-        super()._do_enable()
-        logger.debug('Enabled Serverchan notifier')
-
-    def _do_disable(self) -> None:
-        super()._do_disable()
-        logger.debug('Disabled Serverchan notifier')
+    _display_name = 'Serverchan'
 
 
 class PushdeerNotifier(MessageNotifier):
     provider = Pushdeer.get_instance()
-
-    def _do_enable(self) -> None:
-        super()._do_enable()
-        logger.debug('Enabled Pushdeer notifier')
-
-    def _do_disable(self) -> None:
-        super()._do_disable()
-        logger.debug('Disabled Pushdeer notifier')
+    _display_name = 'Pushdeer'
 
 
 class PushplusNotifier(MessageNotifier):
     provider = Pushplus.get_instance()
-
-    def _do_enable(self) -> None:
-        super()._do_enable()
-        logger.debug('Enabled Pushplus notifier')
-
-    def _do_disable(self) -> None:
-        super()._do_disable()
-        logger.debug('Disabled Pushplus notifier')
+    _display_name = 'Pushplus'
 
 
 class TelegramNotifier(MessageNotifier):
     provider = Telegram.get_instance()
-
-    def _do_enable(self) -> None:
-        super()._do_enable()
-        logger.debug('Enabled Telegram notifier')
-
-    def _do_disable(self) -> None:
-        super()._do_disable()
-        logger.debug('Disabled Telegram notifier')
-
-    def _get_began_message_content(self, msg_type: Optional[MessageType] = None) -> str:
-        return super()._get_began_message_content(msg_type='text')
-
-    def _get_ended_message_content(self, msg_type: Optional[MessageType] = None) -> str:
-        return super()._get_ended_message_content(msg_type='text')
-
-    def _get_space_message_content(self, msg_type: Optional[MessageType] = None) -> str:
-        return super()._get_space_message_content(msg_type='text')
-
-    def _get_error_message_content(self, msg_type: Optional[MessageType] = None) -> str:
-        return super()._get_error_message_content(msg_type='text')
+    _display_name = 'Telegram'
+    _forced_template_type = 'text'
 
 
 class BarkNotifier(MessageNotifier):
     provider = Bark.get_instance()
-
-    def _do_enable(self) -> None:
-        super()._do_enable()
-        logger.debug('Enabled Bark notifier')
-
-    def _do_disable(self) -> None:
-        super()._do_disable()
-        logger.debug('Disabled Bark notifier')
+    _display_name = 'Bark'

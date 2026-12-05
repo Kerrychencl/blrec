@@ -20,7 +20,7 @@ from blrec.flv.operators import StreamProfile
 from blrec.flv.utils import format_timestamp
 from blrec.hls import operators as hls_ops
 from blrec.setting.typing import RecordingMode
-from blrec.utils.mixins import AsyncCooperationMixin, AsyncStoppableMixin
+from blrec.utils.mixins import AsyncCooperationMixin, AsyncStoppableMixin, bind_properties
 
 from . import operators as core_ops
 from .metadata_provider import MetadataProvider
@@ -29,30 +29,16 @@ from .stream_param_holder import StreamParamHolder
 
 __all__ = ('StreamRecorderImpl',)
 
-
 logging.getLogger(urllib3.__name__).setLevel(logging.WARNING)
 
 
 class StreamRecorderEventListener(EventListener):
-    async def on_video_file_created(self, path: str, record_start_time: int) -> None:
-        ...
-
-    async def on_video_file_completed(self, path: str) -> None:
-        ...
-
-    async def on_stream_recording_interrupted(
-        self, timestamp: float, duration: float
-    ) -> None:
-        ...
-
-    async def on_stream_recording_recovered(self, timestamp: float) -> None:
-        ...
-
-    async def on_duration_lost(self, duration: float) -> None:
-        ...
-
-    async def on_stream_recording_completed(self) -> None:
-        ...
+    async def on_video_file_created(self, path: str, record_start_time: int) -> None: ...
+    async def on_video_file_completed(self, path: str) -> None: ...
+    async def on_stream_recording_interrupted(self, timestamp: float, duration: float) -> None: ...
+    async def on_stream_recording_recovered(self, timestamp: float) -> None: ...
+    async def on_duration_lost(self, duration: float) -> None: ...
+    async def on_stream_recording_completed(self) -> None: ...
 
 
 class StreamRecorderImpl(
@@ -84,7 +70,6 @@ class StreamRecorderImpl(
         self._live = live
         self._live_monitor = live_monitor
         self._session = requests.Session()
-
         self._recording_mode = recording_mode
         self._buffer_size = buffer_size or io.DEFAULT_BUFFER_SIZE
         self._read_timeout = read_timeout or 3
@@ -102,10 +87,7 @@ class StreamRecorderImpl(
         self._path_provider = PathProvider(live, out_dir, path_template)
         self._rec_statistics = core_ops.SizedStatistics()
         self._dl_statistics: Union[core_ops.StreamStatistics, core_ops.SizedStatistics]
-
-        self._request_exception_handler = core_ops.RequestExceptionHandler(
-            self._stream_url_resolver
-        )
+        self._request_exception_handler = core_ops.RequestExceptionHandler(self._stream_url_resolver)
         self._connection_error_handler = core_ops.ConnectionErrorHandler(
             live, disconnection_timeout=disconnection_timeout
         )
@@ -113,21 +95,12 @@ class StreamRecorderImpl(
 
         self._subscription: abc.DisposableBase
         self._completed: bool = False
-
         self._threads: List[Thread] = []
         self._files: List[str] = []
         self._stream_profile: StreamProfile = {}
         self._record_start_time: Optional[int] = None
         self._stream_available_time: Optional[int] = None
         self._hls_stream_available_time: Optional[int] = None
-
-    @property
-    def stream_url(self) -> str:
-        return self._stream_url_resolver.stream_url
-
-    @property
-    def stream_host(self) -> str:
-        return self._stream_url_resolver.stream_host
 
     @property
     def record_start_time(self) -> Optional[int]:
@@ -170,42 +143,12 @@ class StreamRecorderImpl(
         return self._rec_statistics.rate
 
     @property
-    def out_dir(self) -> str:
-        return self._path_provider.out_dir
-
-    @out_dir.setter
-    def out_dir(self, value: str) -> None:
-        self._path_provider.out_dir = value
-
-    @property
-    def path_template(self) -> str:
-        return self._path_provider.path_template
-
-    @path_template.setter
-    def path_template(self, value: str) -> None:
-        self._path_provider.path_template = value
-
-    @property
-    def stream_format(self) -> StreamFormat:
-        return self._stream_param_holder.stream_format
-
-    @property
     def recording_mode(self) -> RecordingMode:
         return self._recording_mode
 
     @property
-    def quality_number(self) -> QualityNumber:
-        return self._stream_param_holder.quality_number
-
-    @quality_number.setter
-    def quality_number(self, value: QualityNumber) -> None:
-        self._stream_param_holder.quality_number = value
-
-    @property
     def real_quality_number(self) -> Optional[QualityNumber]:
-        if self.stopped:
-            return None
-        return self._stream_param_holder.real_quality_number
+        return None if self.stopped else self._stream_param_holder.real_quality_number
 
     @property
     def filesize_limit(self) -> int:
@@ -230,14 +173,6 @@ class StreamRecorderImpl(
     @read_timeout.setter
     def read_timeout(self, value: int) -> None:
         self._read_timeout = value
-
-    @property
-    def disconnection_timeout(self) -> int:
-        return self._connection_error_handler.disconnection_timeout
-
-    @disconnection_timeout.setter
-    def disconnection_timeout(self, value: int) -> None:
-        self._connection_error_handler.disconnection_timeout = value
 
     @property
     def buffer_size(self) -> int:
@@ -293,8 +228,7 @@ class StreamRecorderImpl(
     async def _do_stop(self) -> None:
         self._logger.debug('Stopping stream recorder...')
         self._stream_param_holder.cancel()
-        thread = self._thread_factory('StreamRecorderDisposer')(self._dispose)
-        thread.start()
+        self._thread_factory('StreamRecorderDisposer')(self._dispose).start()
         for thread in self._threads:
             await self._loop.run_in_executor(None, thread.join, 30)
         self._threads.clear()
@@ -317,11 +251,8 @@ class StreamRecorderImpl(
                 with logger.contextualize(room_id=self._live.room_id):
                     target()
 
-            thread = Thread(
-                target=run, daemon=True, name=f'{name}::{self._live.room_id}'
-            )
+            thread = Thread(target=run, daemon=True, name=f'{name}::{self._live.room_id}')
             self._threads.append(thread)
-
             return thread
 
         return factory
@@ -335,7 +266,6 @@ class StreamRecorderImpl(
         if self._completed:
             return
         self._completed = True
-
         self._dl_statistics.freeze()
         self._rec_statistics.freeze()
         self._emit_event('stream_recording_completed')
@@ -355,23 +285,26 @@ class StreamRecorderImpl(
         self._emit_event('video_file_completed', path)
 
     def _on_recording_interrupted(self, args: Tuple[float, float]) -> None:
-        timestamp, duration = args[0], args[1]
-        datetime_string = datetime.fromtimestamp(timestamp).isoformat()
-        duration_string = format_timestamp(int(duration * 1000))
-        self._logger.warning(
-            f'Recording interrupted, datetime: {datetime_string}, '
-            f'duration: {duration_string}'
-        )
+        timestamp, duration = args
+        dt = datetime.fromtimestamp(timestamp).isoformat()
+        dur = format_timestamp(int(duration * 1000))
+        self._logger.warning(f'Recording interrupted, datetime: {dt}, duration: {dur}')
         self._emit_event('stream_recording_interrupted', timestamp, duration)
 
     def _on_recording_recovered(self, timestamp: float) -> None:
-        datetime_string = datetime.fromtimestamp(timestamp).isoformat()
-        self._logger.warning(f'Recording recovered, datetime: {(datetime_string)}')
+        dt = datetime.fromtimestamp(timestamp).isoformat()
+        self._logger.warning(f'Recording recovered, datetime: {dt}')
         self._emit_event('stream_recording_recovered', timestamp)
 
     def _on_duration_lost(self, duration: float) -> None:
-        self._logger.warning(f'Total duration lost: ≈ {(duration)} s')
+        self._logger.warning(f'Total duration lost: ≈ {duration} s')
         self._emit_event('duration_lost', duration)
 
     def _emit_event(self, name: str, *args: Any, **kwds: Any) -> None:
         self._call_coroutine(self._emit(name, *args, **kwds))
+
+
+bind_properties(StreamRecorderImpl, '_stream_url_resolver', readonly=('stream_url', 'stream_host'))
+bind_properties(StreamRecorderImpl, '_path_provider', writable=('out_dir', 'path_template'))
+bind_properties(StreamRecorderImpl, '_stream_param_holder', readonly=('stream_format',), writable=('quality_number',))
+bind_properties(StreamRecorderImpl, '_connection_error_handler', writable=('disconnection_timeout',))

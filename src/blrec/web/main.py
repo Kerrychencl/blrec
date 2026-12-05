@@ -1,5 +1,5 @@
 import os
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 from brotli_asgi import BrotliMiddleware
 from fastapi import Depends, FastAPI, Request, status
@@ -29,7 +29,6 @@ _env_settings.settings_file = _path
 
 _settings = Settings.load(_env_settings.settings_file)
 _settings.update_from_env_settings(_env_settings)
-
 app = Application(_settings)
 
 if _env_settings.api_key is None:
@@ -44,12 +43,11 @@ api = FastAPI(
     version='v1',
     dependencies=_dependencies,
 )
-
 api.add_middleware(BaseHrefMiddleware)
 api.add_middleware(BrotliMiddleware)
 api.add_middleware(
     CORSMiddleware,
-    allow_origins=['http://localhost:4200'],  # angular development
+    allow_origins=['http://localhost:4200'],
     allow_credentials=True,
     allow_methods=['*'],
     allow_headers=['*'],
@@ -57,42 +55,19 @@ api.add_middleware(
 api.add_middleware(RouteRedirectMiddleware)
 
 
-@api.exception_handler(NotFoundError)
-async def not_found_error_handler(request: Request, exc: NotFoundError) -> JSONResponse:
-    return JSONResponse(
-        status_code=status.HTTP_404_NOT_FOUND,
-        content=dict(ResponseMessage(code=status.HTTP_404_NOT_FOUND, message=str(exc))),
-    )
+def _register_error_handler(exc_cls: Any, code: int) -> None:
+    @api.exception_handler(exc_cls)
+    async def _handler(request: Request, exc: Exception) -> JSONResponse:
+        return JSONResponse(status_code=code, content=dict(ResponseMessage(code=code, message=str(exc))))
 
 
-@api.exception_handler(ForbiddenError)
-async def forbidden_error_handler(
-    request: Request, exc: ForbiddenError
-) -> JSONResponse:
-    return JSONResponse(
-        status_code=status.HTTP_403_FORBIDDEN,
-        content=dict(ResponseMessage(code=status.HTTP_403_FORBIDDEN, message=str(exc))),
-    )
-
-
-@api.exception_handler(ExistsError)
-async def exists_error_handler(request: Request, exc: ExistsError) -> JSONResponse:
-    return JSONResponse(
-        status_code=status.HTTP_409_CONFLICT,
-        content=dict(ResponseMessage(code=status.HTTP_409_CONFLICT, message=str(exc))),
-    )
-
-
-@api.exception_handler(ValidationError)
-async def validation_error_handler(
-    request: Request, exc: ValidationError
-) -> JSONResponse:
-    return JSONResponse(
-        status_code=status.HTTP_406_NOT_ACCEPTABLE,
-        content=dict(
-            ResponseMessage(code=status.HTTP_406_NOT_ACCEPTABLE, message=str(exc))
-        ),
-    )
+for _exc_cls, _code in (
+    (NotFoundError, status.HTTP_404_NOT_FOUND),
+    (ForbiddenError, status.HTTP_403_FORBIDDEN),
+    (ExistsError, status.HTTP_409_CONFLICT),
+    (ValidationError, status.HTTP_406_NOT_ACCEPTABLE),
+):
+    _register_error_handler(_exc_cls, _code)
 
 
 @api.on_event('startup')
@@ -106,38 +81,23 @@ async def on_shuntdown() -> None:
     await app.exit()
 
 
-tasks.app = app
-settings.app = app
-application.app = app
-validation.app = app
-websockets.app = app
-update.app = app
-api.include_router(tasks.router)
-api.include_router(settings.router)
-api.include_router(application.router)
-api.include_router(validation.router)
-api.include_router(websockets.router)
-api.include_router(update.router)
+for _mod in (tasks, settings, application, validation, websockets, update):
+    _mod.app = app  # type: ignore[attr-defined]
+    api.include_router(_mod.router)  # type: ignore[attr-defined]
 
 
 class WebAppFiles(StaticFiles):
     def lookup_path(self, path: str) -> Tuple[str, Optional[os.stat_result]]:
-        if path == '404.html':
-            path = 'index.html'
-        return super().lookup_path(path)
+        return super().lookup_path('index.html' if path == '404.html' else path)
 
-    def file_response(self, full_path: str, *args, **kwargs) -> Response:  # type: ignore # noqa
-        # ignore MIME types from Windows registry
-        # workaround for https://github.com/acgnhiki/blrec/issues/12
+    def file_response(self, full_path: str, *args: Any, **kwargs: Any) -> Response:
         response = super().file_response(full_path, *args, **kwargs)
-        if full_path.endswith('.js'):
-            js_media_type = 'application/javascript'
-            if response.media_type != js_media_type:
-                response.media_type = js_media_type
-                headers = response.headers
-                headers['content-type'] = js_media_type
-                response.raw_headers = headers.raw
-                del response._headers
+        if full_path.endswith('.js') and response.media_type != 'application/javascript':
+            response.media_type = 'application/javascript'
+            headers = response.headers
+            headers['content-type'] = 'application/javascript'
+            response.raw_headers = headers.raw
+            del response._headers
         return response
 
 

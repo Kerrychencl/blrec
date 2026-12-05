@@ -70,12 +70,40 @@ __all__ = (
     'WebHookSettings',
 )
 
-
 DEFAULT_OUT_DIR: Final[str] = os.environ.get('BLREC_DEFAULT_OUT_DIR', '.')
 DEFAULT_LOG_DIR: Final[str] = os.environ.get('BLREC_DEFAULT_LOG_DIR', '~/.blrec/logs/')
-DEFAULT_SETTINGS_FILE: Final[str] = os.environ.get(
-    'BLREC_DEFAULT_SETTINGS_FILE', '~/.blrec/settings.toml'
-)
+DEFAULT_SETTINGS_FILE: Final[str] = os.environ.get('BLREC_DEFAULT_SETTINGS_FILE', '~/.blrec/settings.toml')
+
+_PATH_SEG = r'[^\\/:*?"<>|\t\n\r\f\v\{\}]*?\{(?:roomid|uname|title|area|parent_area|year|month|day|hour|minute|second)\}[^\\/:*?"<>|\t\n\r\f\v\{\}]*?'
+_PATH_TEMPLATE_RE = re.compile(rf'^(?:{_PATH_SEG})+?(?:/(?:{_PATH_SEG})+?)*$')
+_TIMEOUT_VALUES = frozenset((3, 5, 10, 30, 60, 180, 300, 600))
+_V = TypeVar('_V')
+
+
+def _ensure_dir(default: str) -> str:
+    path = os.path.normpath(os.path.expanduser(default))
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def out_dir_factory() -> str:
+    return _ensure_dir(DEFAULT_OUT_DIR)
+
+
+def log_dir_factory() -> str:
+    return _ensure_dir(DEFAULT_LOG_DIR)
+
+
+def _check_dir(path: str) -> str:
+    if not os.path.isdir(os.path.expanduser(path)):
+        raise ValueError(f"'{path}' not a directory")
+    return path
+
+
+def _check_regex(value: str, pattern: str, name: str) -> str:
+    if value != '' and not re.fullmatch(pattern, value):
+        raise ValueError(f'{name} is invalid')
+    return value
 
 
 class EnvSettings(BaseSettings):
@@ -83,20 +111,11 @@ class EnvSettings(BaseSettings):
     out_dir: Annotated[Optional[str], Field(env='BLREC_OUT_DIR')] = None
     log_dir: Annotated[Optional[str], Field(env='BLREC_LOG_DIR')] = None
     api_key: Annotated[
-        Optional[str],
-        Field(
-            env='BLREC_API_KEY',
-            min_length=8,
-            max_length=80,
-            regex=r'[a-zA-Z\d\-]{8,80}',
-        ),
+        Optional[str], Field(env='BLREC_API_KEY', min_length=8, max_length=80, regex=r'[a-zA-Z\d\-]{8,80}')
     ] = None
 
     class Config:
         anystr_strip_whitespace = True
-
-
-_V = TypeVar('_V')
 
 
 class BaseModel(PydanticBaseModel):
@@ -113,8 +132,7 @@ class BaseModel(PydanticBaseModel):
     def _validate_with_collection(value: _V, allowed_values: Collection[_V]) -> None:
         if value not in allowed_values:
             raise ValueError(
-                f'the value {value} does not be allowed, '
-                f'must be one of {", ".join(map(str, allowed_values))}'
+                f'the value {value} does not be allowed, must be one of {", ".join(map(str, allowed_values))}'
             )
 
 
@@ -131,7 +149,7 @@ class HeaderOptions(BaseModel):
 
 class HeaderSettings(HeaderOptions):
     user_agent: str = (
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'  # noqa
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'
     )
     cookie: str = ''
 
@@ -159,40 +177,29 @@ class RecorderOptions(BaseModel):
     recording_mode: Optional[RecordingMode]
     quality_number: Optional[QualityNumber]
     fmp4_stream_timeout: Optional[int]
-    read_timeout: Optional[int]  # seconds
-    disconnection_timeout: Optional[int]  # seconds
-    buffer_size: Annotated[  # bytes
-        Optional[int], Field(ge=4096, le=1024**2 * 512, multiple_of=2)
-    ]
+    read_timeout: Optional[int]
+    disconnection_timeout: Optional[int]
+    buffer_size: Annotated[Optional[int], Field(ge=4096, le=1024**2 * 512, multiple_of=2)]
     save_cover: Optional[bool]
     cover_save_strategy: Optional[CoverSaveStrategy]
 
-    @validator('fmp4_stream_timeout')
-    def _validate_fmp4_stream_timeout(cls, v: Optional[int]) -> Optional[int]:
+    @validator('fmp4_stream_timeout', 'read_timeout')
+    def _validate_timeouts(cls, v: Optional[int]) -> Optional[int]:
         if v is not None:
-            allowed_values = frozenset((3, 5, 10, 30, 60, 180, 300, 600))
-            cls._validate_with_collection(v, allowed_values)
+            cls._validate_with_collection(v, _TIMEOUT_VALUES)
         return v
-
-    @validator('read_timeout')
-    def _validate_read_timeout(cls, value: Optional[int]) -> Optional[int]:
-        if value is not None:
-            allowed_values = frozenset((3, 5, 10, 30, 60, 180, 300, 600))
-            cls._validate_with_collection(value, allowed_values)
-        return value
 
     @validator('disconnection_timeout')
     def _validate_disconnection_timeout(cls, value: Optional[int]) -> Optional[int]:
         if value is not None:
-            allowed_values = frozenset(60 * i for i in (3, 5, 10, 15, 20, 30))
-            cls._validate_with_collection(value, allowed_values)
+            cls._validate_with_collection(value, frozenset(60 * i for i in (3, 5, 10, 15, 20, 30)))
         return value
 
 
 class RecorderSettings(RecorderOptions):
     stream_format: StreamFormat = 'flv'
     recording_mode: RecordingMode = 'standard'
-    quality_number: QualityNumber = 20000  # 4K, the highest quality.
+    quality_number: QualityNumber = 20000
     fmp4_stream_timeout: int = 10
     read_timeout: int = 3
     disconnection_timeout: int = 600
@@ -215,82 +222,37 @@ class PostprocessingSettings(PostprocessingOptions):
 
 class OutputOptions(BaseModel):
     path_template: Optional[str]
-    filesize_limit: Optional[int]  # file size in bytes
-    duration_limit: Optional[int]  # duration in seconds
+    filesize_limit: Optional[int]
+    duration_limit: Optional[int]
 
     @validator('path_template')
     def _validate_path_template(cls, value: Optional[str]) -> Optional[str]:
-        if value is not None:
-            pattern = r'''^
-                (?:
-                    [^\\/:*?"<>|\t\n\r\f\v\{\}]*?
-                    \{
-                    (?:
-                        roomid|uname|title|area|parent_area|
-                        year|month|day|hour|minute|second
-                    )
-                    \}
-                    [^\\/:*?"<>|\t\n\r\f\v\{\}]*?
-                )+?
-                (?:
-                    /
-                    (?:
-                        [^\\/:*?"<>|\t\n\r\f\v\{\}]*?
-                        \{
-                        (?:
-                            roomid|uname|title|area|parent_area|
-                            year|month|day|hour|minute|second
-                        )
-                        \}
-                        [^\\/:*?"<>|\t\n\r\f\v\{\}]*?
-                    )+?
-                )*
-            $'''
-            if not re.fullmatch(pattern, value, re.VERBOSE):
-                raise ValueError(f"invalid path template: '{value}'")
+        if value is not None and not _PATH_TEMPLATE_RE.fullmatch(value):
+            raise ValueError(f"invalid path template: '{value}'")
         return value
 
     @validator('filesize_limit')
     def _validate_filesize_limit(cls, value: Optional[int]) -> Optional[int]:
-        # file size in bytes, 0 indicates not limit。
-        if value is not None:
-            if not (0 <= value <= 1073731086581):  # 1073731086581(999.99 GB)
-                raise ValueError(
-                    'The filesize limit must be in the range of 0 to 1073731086581'
-                )
+        if value is not None and not (0 <= value <= 1073731086581):
+            raise ValueError('The filesize limit must be in the range of 0 to 1073731086581')
         return value
 
     @validator('duration_limit')
     def _validate_duration_limit(cls, value: Optional[int]) -> Optional[int]:
-        # duration in seconds, 0 indicates not limit。
-        if value is not None:
-            if not (0 <= value <= 359999):  # 359999(99:59:59)
-                raise ValueError(
-                    'The duration limit must be in the range of 0 to 359999'
-                )
+        if value is not None and not (0 <= value <= 359999):
+            raise ValueError('The duration limit must be in the range of 0 to 359999')
         return value
-
-
-def out_dir_factory() -> str:
-    path = os.path.normpath(os.path.expanduser(DEFAULT_OUT_DIR))
-    os.makedirs(path, exist_ok=True)
-    return path
 
 
 class OutputSettings(OutputOptions):
     out_dir: Annotated[str, Field(default_factory=out_dir_factory)]
-    path_template: str = (
-        '{roomid} - {uname}/'
-        'blive_{roomid}_{year}-{month}-{day}-{hour}{minute}{second}'
-    )
-    filesize_limit: int = 0  # no limit by default
-    duration_limit: int = 0  # no limit by default
+    path_template: str = '{roomid} - {uname}/blive_{roomid}_{year}-{month}-{day}-{hour}{minute}{second}'
+    filesize_limit: int = 0
+    duration_limit: int = 0
 
     @validator('out_dir')
     def _validate_dir(cls, path: str) -> str:
-        if not os.path.isdir(os.path.expanduser(path)):
-            raise ValueError(f"'{path}' not a directory")
-        return path
+        return _check_dir(path)
 
 
 class TaskOptions(BaseModel):
@@ -302,24 +264,13 @@ class TaskOptions(BaseModel):
 
     @classmethod
     def from_settings(cls, settings: TaskSettings) -> TaskOptions:
-        return cls(
-            **settings.dict(
-                include={'output', 'header', 'danmaku', 'recorder', 'postprocessing'}
-            )
-        )
+        return cls(**settings.dict(include={'output', 'header', 'danmaku', 'recorder', 'postprocessing'}))
 
 
 class TaskSettings(TaskOptions):
-    # must use the real room id rather than the short room id!
     room_id: Annotated[int, Field(ge=1, lt=2**100)]
     enable_monitor: bool = True
     enable_recorder: bool = True
-
-
-def log_dir_factory() -> str:
-    path = os.path.normpath(os.path.expanduser(DEFAULT_LOG_DIR))
-    os.makedirs(path, exist_ok=True)
-    return path
 
 
 class LoggingSettings(BaseModel):
@@ -329,26 +280,22 @@ class LoggingSettings(BaseModel):
 
     @validator('log_dir')
     def _validate_dir(cls, path: str) -> str:
-        if not os.path.isdir(os.path.expanduser(path)):
-            raise ValueError(f"'{path}' not a directory")
-        return path
+        return _check_dir(path)
 
 
 class SpaceSettings(BaseModel):
-    check_interval: int = 60  # 1 minutes
-    space_threshold: int = 1024**3  # 1 GB
+    check_interval: int = 60
+    space_threshold: int = 1024**3
     recycle_records: bool = False
 
     @validator('check_interval')
     def _validate_interval(cls, value: int) -> int:
-        allowed_values = frozenset((0, 10, 30, *(60 * i for i in (1, 3, 5, 10))))
-        cls._validate_with_collection(value, allowed_values)
+        cls._validate_with_collection(value, frozenset((0, 10, 30, *(60 * i for i in (1, 3, 5, 10)))))
         return value
 
     @validator('space_threshold')
     def _validate_threshold(cls, value: int) -> int:
-        allowed_values = frozenset(1024**3 * i for i in (1, 3, 5, 10, 20))
-        cls._validate_with_collection(value, allowed_values)
+        cls._validate_with_collection(value, frozenset(1024**3 * i for i in (1, 3, 5, 10, 20)))
         return value
 
 
@@ -365,9 +312,7 @@ class ServerchanSettings(BaseModel):
 
     @validator('sendkey')
     def _validate_sendkey(cls, value: str) -> str:
-        if value != '' and not re.fullmatch(r'[a-zA-Z\d]+', value):
-            raise ValueError('sendkey is invalid')
-        return value
+        return _check_regex(value, r'[a-zA-Z\d]+', 'sendkey')
 
 
 class PushdeerSettings(BaseModel):
@@ -376,17 +321,11 @@ class PushdeerSettings(BaseModel):
 
     @validator('server')
     def _validate_server(cls, value: str) -> str:
-        if value != '' and not re.fullmatch(r'https?://.+', value):
-            raise ValueError('server is invalid')
-        return value
+        return _check_regex(value, r'https?://.+', 'server')
 
     @validator('pushkey')
     def _validate_pushkey(cls, value: str) -> str:
-        if value != '' and not re.fullmatch(
-            r'PDU\d+T[a-zA-Z\d]{32}(,PDU\d+T[a-zA-Z\d]{32}){0,99}', value
-        ):
-            raise ValueError('pushkey is invalid')
-        return value
+        return _check_regex(value, r'PDU\d+T[a-zA-Z\d]{32}(,PDU\d+T[a-zA-Z\d]{32}){0,99}', 'pushkey')
 
 
 class PushplusSettings(BaseModel):
@@ -395,9 +334,7 @@ class PushplusSettings(BaseModel):
 
     @validator('token')
     def _validate_token(cls, value: str) -> str:
-        if value != '' and not re.fullmatch(r'[a-z\d]{32}', value):
-            raise ValueError('token is invalid')
-        return value
+        return _check_regex(value, r'[a-z\d]{32}', 'token')
 
 
 class TelegramSettings(BaseModel):
@@ -407,23 +344,15 @@ class TelegramSettings(BaseModel):
 
     @validator('token')
     def _validate_token(cls, value: str) -> str:
-        if value != '' and not re.fullmatch(r'[0-9]{8,10}:[a-zA-Z0-9_-]{35}', value):
-            raise ValueError('token is invalid')
-        return value
+        return _check_regex(value, r'[0-9]{8,10}:[a-zA-Z0-9_-]{35}', 'token')
 
     @validator('chatid')
     def _validate_chatid(cls, value: str) -> str:
-        if value != '' and not re.fullmatch(r'(-|[0-9]){0,}', value):
-            raise ValueError('chatid is invalid')
-        return value
+        return _check_regex(value, r'(-|[0-9]){0,}', 'chatid')
 
     @validator('server')
     def _validate_server(cls, value: str) -> str:
-        if value != '' and not re.fullmatch(
-            r'^https?:\/\/[a-zA-Z0-9-_.]+(:[0-9]+)?', value
-        ):
-            raise ValueError('server is invalid')
-        return value
+        return _check_regex(value, r'^https?:\/\/[a-zA-Z0-9-_.]+(:[0-9]+)?', 'server')
 
 
 class BarkSettings(BaseModel):
@@ -432,15 +361,11 @@ class BarkSettings(BaseModel):
 
     @validator('server')
     def _validate_server(cls, value: str) -> str:
-        if value != '' and not re.fullmatch(r'https?://.+', value):
-            raise ValueError('server is invalid')
-        return value
+        return _check_regex(value, r'https?://.+', 'server')
 
     @validator('pushkey')
     def _validate_pushkey(cls, value: str) -> str:
-        if value != '' and not re.fullmatch(r'[a-zA-Z\d]+', value):
-            raise ValueError('pushkey is invalid')
-        return value
+        return _check_regex(value, r'[a-zA-Z\d]+', 'pushkey')
 
 
 class NotifierSettings(BaseModel):
@@ -456,154 +381,82 @@ class NotificationSettings(BaseModel):
 
 class MessageTemplateSettings(BaseModel):
     began_message_type: MessageType
-    began_message_title: str
-    began_message_content: str
+    began_message_title: str = ''
+    began_message_content: str = ''
     ended_message_type: MessageType
-    ended_message_title: str
-    ended_message_content: str
+    ended_message_title: str = ''
+    ended_message_content: str = ''
     space_message_type: MessageType
-    space_message_title: str
-    space_message_content: str
+    space_message_title: str = ''
+    space_message_content: str = ''
     error_message_type: MessageType
-    error_message_title: str
-    error_message_content: str
+    error_message_title: str = ''
+    error_message_content: str = ''
 
 
 class EmailMessageTemplateSettings(MessageTemplateSettings):
     began_message_type: EmailMessageType = 'html'
-    began_message_title: str = ''
-    began_message_content: str = ''
     ended_message_type: EmailMessageType = 'html'
-    ended_message_title: str = ''
-    ended_message_content: str = ''
     space_message_type: EmailMessageType = 'html'
-    space_message_title: str = ''
-    space_message_content: str = ''
     error_message_type: EmailMessageType = 'html'
-    error_message_title: str = ''
-    error_message_content: str = ''
 
 
 class ServerchanMessageTemplateSettings(MessageTemplateSettings):
     began_message_type: ServerchanMessageType = 'markdown'
-    began_message_title: str = ''
-    began_message_content: str = ''
     ended_message_type: ServerchanMessageType = 'markdown'
-    ended_message_title: str = ''
-    ended_message_content: str = ''
     space_message_type: ServerchanMessageType = 'markdown'
-    space_message_title: str = ''
-    space_message_content: str = ''
     error_message_type: ServerchanMessageType = 'markdown'
-    error_message_title: str = ''
-    error_message_content: str = ''
 
 
 class PushdeerMessageTemplateSettings(MessageTemplateSettings):
     began_message_type: PushdeerMessageType = 'markdown'
-    began_message_title: str = ''
-    began_message_content: str = ''
     ended_message_type: PushdeerMessageType = 'markdown'
-    ended_message_title: str = ''
-    ended_message_content: str = ''
     space_message_type: PushdeerMessageType = 'markdown'
-    space_message_title: str = ''
-    space_message_content: str = ''
     error_message_type: PushdeerMessageType = 'markdown'
-    error_message_title: str = ''
-    error_message_content: str = ''
 
 
 class PushplusMessageTemplateSettings(MessageTemplateSettings):
     began_message_type: PushplusMessageType = 'markdown'
-    began_message_title: str = ''
-    began_message_content: str = ''
     ended_message_type: PushplusMessageType = 'markdown'
-    ended_message_title: str = ''
-    ended_message_content: str = ''
     space_message_type: PushplusMessageType = 'markdown'
-    space_message_title: str = ''
-    space_message_content: str = ''
     error_message_type: PushplusMessageType = 'markdown'
-    error_message_title: str = ''
-    error_message_content: str = ''
 
 
 class TelegramMessageTemplateSettings(MessageTemplateSettings):
     began_message_type: TelegramMessageType = 'html'
-    began_message_title: str = ''
-    began_message_content: str = ''
     ended_message_type: TelegramMessageType = 'html'
-    ended_message_title: str = ''
-    ended_message_content: str = ''
     space_message_type: TelegramMessageType = 'html'
-    space_message_title: str = ''
-    space_message_content: str = ''
     error_message_type: TelegramMessageType = 'html'
-    error_message_title: str = ''
-    error_message_content: str = ''
 
 
 class BarkMessageTemplateSettings(MessageTemplateSettings):
     began_message_type: BarkMessageType = 'markdown'
-    began_message_title: str = ''
-    began_message_content: str = ''
     ended_message_type: BarkMessageType = 'markdown'
-    ended_message_title: str = ''
-    ended_message_content: str = ''
     space_message_type: BarkMessageType = 'markdown'
-    space_message_title: str = ''
-    space_message_content: str = ''
     error_message_type: BarkMessageType = 'markdown'
-    error_message_title: str = ''
-    error_message_content: str = ''
 
 
-class EmailNotificationSettings(
-    EmailSettings, NotifierSettings, NotificationSettings, EmailMessageTemplateSettings
-):
+class EmailNotificationSettings(EmailSettings, NotifierSettings, NotificationSettings, EmailMessageTemplateSettings):
     pass
 
 
-class ServerchanNotificationSettings(
-    ServerchanSettings,
-    NotifierSettings,
-    NotificationSettings,
-    ServerchanMessageTemplateSettings,
-):
+class ServerchanNotificationSettings(ServerchanSettings, NotifierSettings, NotificationSettings, ServerchanMessageTemplateSettings):
     pass
 
 
-class PushdeerNotificationSettings(
-    PushdeerSettings,
-    NotifierSettings,
-    NotificationSettings,
-    PushplusMessageTemplateSettings,
-):
+class PushdeerNotificationSettings(PushdeerSettings, NotifierSettings, NotificationSettings, PushplusMessageTemplateSettings):
     pass
 
 
-class PushplusNotificationSettings(
-    PushplusSettings,
-    NotifierSettings,
-    NotificationSettings,
-    PushplusMessageTemplateSettings,
-):
+class PushplusNotificationSettings(PushplusSettings, NotifierSettings, NotificationSettings, PushplusMessageTemplateSettings):
     pass
 
 
-class TelegramNotificationSettings(
-    TelegramSettings,
-    NotifierSettings,
-    NotificationSettings,
-    TelegramMessageTemplateSettings,
-):
+class TelegramNotificationSettings(TelegramSettings, NotifierSettings, NotificationSettings, TelegramMessageTemplateSettings):
     pass
 
 
-class BarkNotificationSettings(
-    BarkSettings, NotifierSettings, NotificationSettings, BarkMessageTemplateSettings
-):
+class BarkNotificationSettings(BarkSettings, NotifierSettings, NotificationSettings, BarkMessageTemplateSettings):
     pass
 
 
@@ -634,10 +487,8 @@ class WebHookSettings(WebHookEventSettings):
 class Settings(BaseModel):
     _MAX_TASKS: ClassVar[int] = 100
     _MAX_WEBHOOKS: ClassVar[int] = 50
-
     _path: str = PrivateAttr()
     version: str = '1.0'
-
     tasks: Annotated[List[TaskSettings], Field(max_items=100)] = []
     output: OutputSettings = OutputSettings()  # type: ignore
     logging: LoggingSettings = LoggingSettings()  # type: ignore
@@ -648,9 +499,7 @@ class Settings(BaseModel):
     postprocessing: PostprocessingSettings = PostprocessingSettings()
     space: SpaceSettings = SpaceSettings()
     email_notification: EmailNotificationSettings = EmailNotificationSettings()
-    serverchan_notification: ServerchanNotificationSettings = (
-        ServerchanNotificationSettings()
-    )
+    serverchan_notification: ServerchanNotificationSettings = ServerchanNotificationSettings()
     pushdeer_notification: PushdeerNotificationSettings = PushdeerNotificationSettings()
     pushplus_notification: PushplusNotificationSettings = PushplusNotificationSettings()
     telegram_notification: TelegramNotificationSettings = TelegramNotificationSettings()
@@ -681,9 +530,7 @@ class Settings(BaseModel):
         return tasks
 
     @validator('webhooks')
-    def _validate_webhooks(
-        cls, webhooks: List[WebHookSettings]
-    ) -> List[WebHookSettings]:
+    def _validate_webhooks(cls, webhooks: List[WebHookSettings]) -> List[WebHookSettings]:
         if len(webhooks) >= cls._MAX_WEBHOOKS:
             raise ValueError(f'Out of max webhooks limits: {cls._MAX_WEBHOOKS}')
         return webhooks

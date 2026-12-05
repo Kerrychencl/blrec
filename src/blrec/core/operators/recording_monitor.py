@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 import time
-from typing import Callable, Final, Optional, Tuple, TypeVar
+from typing import Callable, Optional, Tuple, TypeVar
 
 from reactivex import Observable, Subject, abc
 
 from blrec.bili.live import Live
 from blrec.utils.mixins import AsyncCooperationMixin
+from blrec.utils.operators import pipe_operator
 
 __all__ = ('RecordingMonitor',)
-
 
 _T = TypeVar('_T')
 
@@ -38,48 +38,31 @@ class RecordingMonitor(AsyncCooperationMixin):
         return self._recovered
 
     def _on_duration_updated(self, duration: float) -> None:
-        ts = time.time()
-        self._recovered.on_next(ts)
+        self._recovered.on_next(time.time())
         assert self._duration_subscription is not None
         self._duration_subscription.dispose()
         self._duration_subscription = None
 
     def __call__(self, source: Observable[_T]) -> Observable[_T]:
-        return self._monitor(source)
+        recording = False
+        failed_count = 0
 
-    def _monitor(self, source: Observable[_T]) -> Observable[_T]:
-        CRITERIA: Final[int] = 1
-        recording: bool = False
-        failed_count: int = 0
+        def on_next(observer: abc.ObserverBase[_T], item: _T) -> None:
+            nonlocal recording, failed_count
+            recording = True
+            if failed_count >= 1:
+                if self._duration_subscription is not None:
+                    self._duration_subscription.dispose()
+                self._duration_subscription = self._duration_updated.subscribe(self._on_duration_updated)
+            failed_count = 0
+            observer.on_next(item)
 
-        def subscribe(
-            observer: abc.ObserverBase[_T],
-            scheduler: Optional[abc.SchedulerBase] = None,
-        ) -> abc.DisposableBase:
-            def on_next(item: _T) -> None:
-                nonlocal recording, failed_count
-                recording = True
-                if failed_count >= CRITERIA:
-                    if self._duration_subscription is not None:
-                        self._duration_subscription.dispose()
-                    self._duration_subscription = self._duration_updated.subscribe(
-                        self._on_duration_updated
-                    )
-                failed_count = 0
-                observer.on_next(item)
+        def on_error(observer: abc.ObserverBase[_T], exc: Exception) -> None:
+            nonlocal failed_count
+            if recording:
+                failed_count += 1
+                if failed_count == 1:
+                    self._interrupted.on_next((time.time(), self._duration_provider()))
+            observer.on_error(exc)
 
-            def on_error(exc: Exception) -> None:
-                nonlocal failed_count
-                if recording:
-                    failed_count += 1
-                    if failed_count == CRITERIA:
-                        ts = time.time()
-                        duration = self._duration_provider()
-                        self._interrupted.on_next((ts, duration))
-                observer.on_error(exc)
-
-            return source.subscribe(
-                on_next, on_error, observer.on_completed, scheduler=scheduler
-            )
-
-        return Observable(subscribe)
+        return pipe_operator(source, on_next, on_error=on_error)
